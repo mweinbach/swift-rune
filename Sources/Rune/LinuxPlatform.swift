@@ -1073,6 +1073,7 @@ final class LinuxWindowSession<State> {
             launchActivation = nil
             let token = visible ? LinuxWindowActivation.token(for: queued) : nil
             LinuxTransientHost.show(window, handle: handle, spec: app.transientSpec, show: visible)
+            if visible { menu.attach(to: window) }
             if let token { activate(token: token) }
         }
         announceWindow()
@@ -1102,6 +1103,7 @@ final class LinuxWindowSession<State> {
     func finish(deliverQuit: Bool = true) {
         guard !finished else { return }
         finished = true
+        menu.detach()
         runtime.detachNetworkWatch()
         pressure = nil
         discardParkedRenderer(releasingWindow: true)
@@ -1207,6 +1209,7 @@ final class LinuxWindowSession<State> {
         let accessibilityChanged = accessibility.pump(runtime: runtime, at: t) {
             if inspection?.backgroundLocked != true { reveal(.open) }
         }
+        menu.pollNative()
         if runtime.hasPopup, menu.activeSection != nil { menu.dismiss() }
         menu.applyFocus(at: t)
         if inspection == nil { popup.refresh(at: t) }
@@ -1487,6 +1490,7 @@ final class LinuxWindowSession<State> {
                 settledFrame = nil
                 surfaceGeneration.invalidate()
                 LinuxTransientHost.show(window, handle: handle, spec: app.transientSpec, show: true)
+                menu.attach(to: window)
             }
         }
         rune_linux_restore_if_minimized(window)
@@ -1519,6 +1523,7 @@ final class LinuxWindowSession<State> {
     }
 
     private func unmap() {
+        menu.detach()
         LinuxWindowActivation.forget(rune_linux_id(window))
         activator.cancel()
         flushWaylandLinks()
@@ -2800,14 +2805,15 @@ final class LinuxWindowSession<State> {
             return
         }
         let altGr = event.modifiers & UInt32(RuneLinuxAltGr) != 0
-        let match = event.active && !altGr ? keyEvent.flatMap(menu.matching) : nil
+        let match = event.active && !altGr
+            ? menu.matching(physical: LinuxDesktopKey.physical(event.scan), logical: keyEvent, mods: mods) : nil
         let revision = menu.revision
+        if let match, !match.keysFirst, menu.fire(match, revision: revision) {
+            menuConsumedKeys.insert(event.scan)
+            suppressText = true
+            return
+        }
         if event.active, let keyEvent {
-            if let match, !match.keysFirst, menu.fire(match, revision: revision) {
-                menuConsumedKeys.insert(event.scan)
-                suppressText = true
-                return
-            }
             if match == nil, (!altGr && menu.navigate(keyEvent)) || menu.activeSection != nil {
                 menuConsumedKeys.insert(event.scan)
                 suppressText = true

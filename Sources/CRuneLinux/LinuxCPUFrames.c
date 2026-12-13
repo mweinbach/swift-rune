@@ -2,6 +2,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "RuneLinuxWayland.h"
 #include "LinuxCPUFrames.h"
 #include <SDL2/SDL_syswm.h>
 #include <X11/Xutil.h>
@@ -28,6 +29,8 @@ typedef struct {
 } Buffer;
 
 typedef struct {
+    struct wl_display *display;
+    uint64_t display_generation;
     struct wl_event_queue *queue;
     struct wl_shm *shm;
     struct wl_shm_pool *pool;
@@ -101,6 +104,9 @@ static bool wayland_open(RuneLinuxCPUFrames *frames) {
     WaylandFrames *w = calloc(1, sizeof *w);
     if (!w) return false;
     frames->buffers = w;
+    w->display = frames->display;
+    w->display_generation = rune_linux_wayland_bind_display(w->display);
+    if (!w->display_generation) return false;
     frames->has_alpha = true;
     w->latest = -1;
     // Never dispatch SDL input or shell callbacks during a buffer query.
@@ -118,13 +124,18 @@ static bool wayland_open(RuneLinuxCPUFrames *frames) {
     return ok;
 }
 
+static bool frames_live(const WaylandFrames *w) {
+    return w && rune_linux_wayland_display_matches(w->display, w->display_generation);
+}
+
 static void free_pool(WaylandFrames *w) {
+    const bool alive = frames_live(w);
     for (int i = 0; i < slots; ++i) {
         Buffer *b = &w->buffers[i];
-        if (b->buffer) wl_buffer_destroy(b->buffer);
+        if (alive && b->buffer) wl_buffer_destroy(b->buffer);
         *b = (Buffer){ .missed_count = -1 };
     }
-    if (w->pool) wl_shm_pool_destroy(w->pool);
+    if (alive && w->pool) wl_shm_pool_destroy(w->pool);
     if (w->bytes) munmap(w->bytes, w->length);
     w->pool = NULL;
     w->bytes = NULL;
@@ -165,7 +176,7 @@ static int32_t wayland_put(RuneLinuxCPUFrames *frames, const uint8_t *pixels, in
     WaylandFrames *w = frames->buffers;
     struct wl_surface *surface = (struct wl_surface *)frames->native;
     uint32_t format = opaque ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888;
-    if (wl_display_dispatch_queue_pending(frames->display, w->queue) < 0 ||
+    if (!frames_live(w) || wl_display_dispatch_queue_pending(frames->display, w->queue) < 0 ||
         !ensure_pool(w, width, height, format)) return -1;
 
     int at = w->latest;
@@ -250,7 +261,7 @@ RuneLinuxCPUFrames *rune_cpu_frames_create(SDL_Window *window) {
 static WaylandFrames *cpu_wayland(RuneLinuxWindow *host) {
     RuneLinuxCPUFrames *frames = host ? rune_linux_cpu_frames(host) : NULL;
     if (!frames || frames->retired || frames->kind != RuneEmbedWayland) return NULL;
-    return frames->buffers;
+    return frames_live(frames->buffers) ? frames->buffers : NULL;
 }
 
 static void frame_ready(void *data, struct wl_callback *callback, uint32_t time) {
@@ -309,6 +320,7 @@ bool rune_linux_cpu_available(RuneLinuxWindow *host, int32_t width, int32_t heig
     if (frames->kind != RuneEmbedWayland) return true;
     WaylandFrames *w = frames->buffers;
     uint32_t format = opaque ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888;
+    if (!frames_live(w)) return false;
     if (w->width != width || w->height != height || w->format != format) return true;
     if (wl_display_dispatch_queue_pending(frames->display, w->queue) < 0) return true;
     for (int i = 0; i < slots; ++i) if (!w->buffers[i].busy) return true;
@@ -337,7 +349,7 @@ void rune_cpu_frames_trim(RuneLinuxCPUFrames *frames) {
     } else if (frames->kind == RuneEmbedWayland) {
         WaylandFrames *w = frames->buffers;
         if (frames->retired) {
-            if (w->next_frame) wl_callback_destroy(w->next_frame);
+            if (w->next_frame && frames_live(w)) wl_callback_destroy(w->next_frame);
             w->next_frame = NULL;
             w->ready = false;
         }
@@ -353,10 +365,12 @@ void rune_cpu_frames_destroy(RuneLinuxCPUFrames *frames) {
             rune_x11_upload_destroy(frames->buffers);
         } else {
             WaylandFrames *w = frames->buffers;
-            if (w->next_frame) wl_callback_destroy(w->next_frame);
+            if (w->next_frame && frames_live(w)) wl_callback_destroy(w->next_frame);
             free_pool(w);
-            if (w->shm) wl_shm_destroy(w->shm);
-            if (w->queue) wl_event_queue_destroy(w->queue);
+            if (frames_live(w)) {
+                if (w->shm) wl_shm_destroy(w->shm);
+                if (w->queue) wl_event_queue_destroy(w->queue);
+            }
             free(w);
         }
     }

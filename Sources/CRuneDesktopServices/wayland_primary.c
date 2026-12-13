@@ -207,16 +207,16 @@ int rune_wayland_primary_owns(struct RuneWaylandPrimary *board) {
 
 /* Once the compositor has disconnected, release only client-side objects.
    Sending protocol destructors on this connection can never complete. */
-void rune_wayland_primary_abandon(struct RuneWaylandPrimary *board) {
+void rune_wayland_primary_abandon(struct RuneWaylandPrimary *board, int display_alive) {
     if (!board) return;
-    if (board->source) wl_proxy_destroy(board->source);
+    if (display_alive && board->source) wl_proxy_destroy(board->source);
     for (GList *it = board->offers; it; it = it->next) {
         struct PrimaryOffer *offer = it->data;
-        if (offer->proxy) wl_proxy_destroy(offer->proxy);
+        if (display_alive && offer->proxy) wl_proxy_destroy(offer->proxy);
         offer->proxy = NULL;
     }
-    if (board->device) wl_proxy_destroy(board->device);
-    if (board->manager) wl_proxy_destroy(board->manager);
+    if (display_alive && board->device) wl_proxy_destroy(board->device);
+    if (display_alive && board->manager) wl_proxy_destroy(board->manager);
     board->source = board->device = board->manager = NULL;
     rune_wayland_primary_close(board);
 }

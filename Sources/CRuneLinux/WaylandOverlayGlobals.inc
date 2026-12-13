@@ -126,7 +126,7 @@ static struct OverlayGlobals *overlay_display(GdkDisplay *display) {
         struct OverlayGlobals *g = link->data;
         if (g->display == display && !g->retired) return g;
     }
-    struct wl_display *wayland = gdk_wayland_display_get_wl_display(display);
+    struct wl_display *wayland = overlay_connection(display);
     if (!wayland || wl_display_get_error(wayland)) return NULL;
     struct wl_event_queue *queue = wl_display_create_queue(wayland);
     if (!queue) return NULL;

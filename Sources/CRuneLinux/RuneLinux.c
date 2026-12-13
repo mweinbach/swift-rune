@@ -181,7 +181,10 @@ static void end_video(void) {
 #ifdef SDL_VIDEO_DRIVER_WAYLAND
         struct wl_display *display = teardown_display;
         teardown_display = NULL;
-        (void)rune_wayland_sync_display(display, RuneWaylandSyncTimeoutMs);
+        if (rune_linux_wayland_display_alive(display)) {
+            (void)rune_wayland_sync_display(display, RuneWaylandSyncTimeoutMs);
+            rune_linux_wayland_mark_display_dead(display);
+        }
 #endif
         owns_video = false;
     }
@@ -281,6 +284,21 @@ static RuneLinuxWindow *open_window(const char *title, RuneLinuxWindowOptions op
                                         width, height, flags);
     }
     if (!host->window) return fail_open(host);
+#ifdef SDL_VIDEO_DRIVER_WAYLAND
+    // Register before the CPU presenter or any other borrowed holder binds.
+    // Sibling windows share the SDL video lifetime, including failed opens.
+    if (!teardown_display && rune_linux_is_wayland()) {
+        SDL_SysWMinfo info = {0};
+        SDL_VERSION(&info.version);
+        if (SDL_GetWindowWMInfo(host->window, &info) && info.subsystem == SDL_SYSWM_WAYLAND) {
+            teardown_display = info.info.wl.display;
+            if (!rune_linux_wayland_mark_display_live(teardown_display)) {
+                SDL_SetError("Cannot register Wayland display");
+                return fail_open(host);
+            }
+        }
+    }
+#endif
     rune_linux_sync_utf8_title(host->window, title);
     if (options.physicalWidth && options.physicalHeight) {
         int w, h, pw, ph;
@@ -311,12 +329,6 @@ static RuneLinuxWindow *open_window(const char *title, RuneLinuxWindowOptions op
     SDL_StartTextInput();
     host->observes_wayland_input = SDL_strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0;
     if (host->observes_wayland_input && wayland_windows++ == 0) {
-#ifdef SDL_VIDEO_DRIVER_WAYLAND
-        SDL_SysWMinfo info = {0};
-        SDL_VERSION(&info.version);
-        if (SDL_GetWindowWMInfo(host->window, &info) && info.subsystem == SDL_SYSWM_WAYLAND)
-            teardown_display = info.info.wl.display;
-#endif
         wayland_video_thread = true;
         rune_wayland_text_input_open(host->window);
         SDL_AddEventWatch(mark_native_input, NULL);
@@ -342,7 +354,7 @@ const char *rune_linux_error(void) { return SDL_GetError(); }
 static void cancel_float_frame(RuneLinuxWindow *host) {
 #ifdef SDL_VIDEO_DRIVER_WAYLAND
     if (host->float_frame) {
-        wl_callback_destroy(host->float_frame);
+        if (rune_linux_wayland_display_alive(teardown_display)) wl_callback_destroy(host->float_frame);
         host->float_frame = NULL;
     }
 #endif
@@ -430,7 +442,7 @@ static bool prepare_float_frame(RuneLinuxWindow *host) {
         SDL_SysWMinfo info = {0};
         SDL_VERSION(&info.version);
         if (SDL_GetWindowWMInfo(host->window, &info) && info.subsystem == SDL_SYSWM_WAYLAND &&
-            info.info.wl.surface) {
+            info.info.wl.surface && rune_linux_wayland_display_alive(info.info.wl.display)) {
             static const struct wl_callback_listener listener = { .done = float_frame_ready };
             host->float_frame = wl_surface_frame(info.info.wl.surface);
             if (host->float_frame && wl_callback_add_listener(host->float_frame, &listener, host) < 0)
@@ -952,7 +964,7 @@ int rune_linux_next_event(int timeoutMs, RuneLinuxEvent *out) {
     *out = (RuneLinuxEvent){0};
     collecting_input = true;
 #ifdef SDL_VIDEO_DRIVER_WAYLAND
-    if (timeoutMs != 0 && display_wake_fd >= 0 && teardown_display) {
+    if (timeoutMs != 0 && display_wake_fd >= 0 && rune_linux_wayland_display_alive(teardown_display)) {
         int count = wait_display_event(teardown_display, timeoutMs, &event);
         collecting_input = false;
         if (count <= 0) return count;

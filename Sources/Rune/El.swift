@@ -1994,7 +1994,7 @@ final class MemoLayoutChildren<State> {
             let ordinal = count
             count += 1
             footprint.charge(child)
-            if let data = child._cold, data.memoInspection == nil { handlerHeap.include(data) }
+            if let data = child._cold { handlerHeap.include(data) }
             if compact, child._cold?.memoLabelKey == nil, let key = child.staticMemoLabel(scale: scale) {
                 labels[ordinal] = key
             }
@@ -2144,6 +2144,7 @@ final class ElColdData<State> {
     var focusRingAlways = false
     var scrollXWheelEnabled = false
     var clipFadeOnlyWhileMoving = false
+    var memoShared: MemoSharedBuffers = []
     var nativeView: NativeView?
     @ElColdOptional var retainedLayerSpec: RetainedLayerSpec? = nil
     @ElColdOptional var memoInspection: ElementMemo? = nil
@@ -2264,7 +2265,7 @@ final class ElColdData<State> {
     var a11yShortcutHint: String? = nil
     var a11yHref: String? = nil
 
-    var richSpans: [TextSpan]? = nil
+    var richSpans: [TextSpan]? = nil { didSet { memoShared.remove(.spans) } }
     var textHighlights: [TextHighlight]? = nil
     var textLinks: [TextLink]? = nil
     var liveText: LiveText? = nil
@@ -2454,8 +2455,12 @@ final class ElColdData<State> {
     fileprivate var _runtimeExtras: [String: Any]? = nil
     var runtimeExtras: [String: Any] {
         get { _runtimeExtras ?? [:] }
-        set { _runtimeExtras = newValue.isEmpty ? nil : newValue }
+        set {
+            memoShared.remove(.extras)
+            _runtimeExtras = newValue.isEmpty ? nil : newValue
+        }
         _modify {
+            memoShared.remove(.extras)
             var dict = _runtimeExtras ?? [:]
             _runtimeExtras = nil
             defer { _runtimeExtras = dict.isEmpty ? nil : dict }
@@ -2554,6 +2559,7 @@ final class ElColdData<State> {
         copyTextAndMediaFields(to: c)
         copyStyleAndHandlerFields(to: c)
         copyWave1AFields(to: c)
+        c.memoShared = memoShared
         return c
     }
 
@@ -2961,6 +2967,7 @@ public struct El<State> {
     public var textContent: TextStr? {
         get { textStorage }
         set {
+            if _cold?.memoShared.contains(.label) == true { ensureCold().memoShared.remove(.label) }
             textStorage = newValue
             if isSecure { textStorage?.materializeOwned() }
         }
@@ -3302,6 +3309,7 @@ public struct El<State> {
         get { _cold?.handlersBox?.value ?? ElementHandlers<State>() }
         set {
             let box = ensureCold()
+            box.memoShared.remove(.handlers)
             var newValue = newValue
             newValue.fieldSingleLine = box.fieldSingleLine
             newValue.fieldInputBudget = box.fieldInputBudget
@@ -3315,6 +3323,7 @@ public struct El<State> {
         }
         _modify {
             let cold = ensureCold()
+            cold.memoShared.remove(.handlers)
             if !isKnownUniquelyReferenced(&cold.handlersBox) {
                 cold.handlersBox = ElHandlersBox(cold.handlersBox?.value ?? ElementHandlers())
             }

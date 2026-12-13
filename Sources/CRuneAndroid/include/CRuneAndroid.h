@@ -8,6 +8,11 @@
 #include "RuneAndroidPrewarm.h"
 
 int64_t rune_android_frame_lag_nanos(void);
+// The native window is borrowed for the current frame callback only.
+// An unchanged frame still schedules work but won't swap or call swapped.
+void *rune_android_frame_window(void);
+int32_t rune_android_frame_can_skip(void);
+void rune_android_frame_unchanged(void);
 
 typedef struct {
     int32_t action;

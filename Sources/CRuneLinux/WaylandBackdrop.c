@@ -1,4 +1,5 @@
 #if defined(__linux__) && !defined(__ANDROID__)
+#include "RuneLinuxWayland.h"
 #include "CRuneLinux.h"
 #include "../CSDL2/shim.h"
 #include <SDL2/SDL_syswm.h>
@@ -51,6 +52,7 @@ struct RuneLinuxBackdrop {
 
 struct BackdropGlobals {
     struct wl_display *display;
+    uint64_t display_generation;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
     struct wl_proxy *ext, *kde;
@@ -64,8 +66,12 @@ struct BackdropGlobals {
 // surfaces are borrowed. Each display owns just one registry listener.
 static _Thread_local BackdropGlobals *displays;
 
+static bool globals_live(const BackdropGlobals *g) {
+    return g && rune_linux_wayland_display_matches(g->display, g->display_generation);
+}
+
 static int32_t preferred(const BackdropGlobals *g) {
-    if (!g || !g->compositor) return 0;
+    if (!globals_live(g) || !g->compositor) return 0;
     if (g->ext) return (g->capabilities & 1u) ? 2 : 1;
     return g->kde ? 3 : 0;
 }
@@ -133,7 +139,7 @@ static void registry_removed(void *data, struct wl_registry *registry, uint32_t 
 static void release_globals(BackdropGlobals *g) {
     // GDK frees every proxy when it disconnects the display. Do not touch
     // display storage after its owner has marked the connection closed.
-    if (!g->display) { free(g); return; }
+    if (!globals_live(g)) { free(g); return; }
     destroy_ext_manager(g);
     if (g->kde) wl_proxy_destroy(g->kde);
     if (g->compositor) wl_compositor_destroy(g->compositor);
@@ -143,10 +149,12 @@ static void release_globals(BackdropGlobals *g) {
 
 static BackdropGlobals *globals_for(struct wl_display *display) {
     for (BackdropGlobals *g = displays; g; g = g->next)
-        if (g->display == display) return g;
+        if (g->display == display && globals_live(g)) return g;
     BackdropGlobals *g = calloc(1, sizeof(*g));
     if (!g) return NULL;
     g->display = display;
+    g->display_generation = rune_linux_wayland_bind_display(display);
+    if (!g->display_generation) { free(g); return NULL; }
     // Do not run input callbacks reentrantly during startup. Switch the
     // live listeners to SDL's queue only after the initial capabilities.
     struct wl_event_queue *queue = wl_display_create_queue(display);
@@ -224,13 +232,13 @@ RuneLinuxBackdrop *rune_linux_backdrop_open(RuneLinuxWindow *host) {
 void rune_linux_backdrop_close(RuneLinuxBackdrop *b) {
     if (!b) return;
     BackdropGlobals *g = b->globals;
-    if (g->display && !wl_display_get_error(g->display)) {
+    if (globals_live(g) && !wl_display_get_error(g->display)) {
         if (b->effect) rune_linux_backdrop_ext_destroy(b);
         if (b->blur) {
             rune_linux_backdrop_kde_unset(b);
             rune_linux_backdrop_kde_release(b);
         }
-    } else if (g->display) {
+    } else if (globals_live(g)) {
         if (b->effect) wl_proxy_destroy(b->effect);
         if (b->blur) wl_proxy_destroy(b->blur);
     }
@@ -265,7 +273,7 @@ int32_t rune_linux_backdrop_protocol(const RuneLinuxBackdrop *b) {
 }
 
 struct wl_region *rune_linux_backdrop_region(RuneLinuxBackdrop *b) {
-    return b && b->globals->compositor ? wl_compositor_create_region(b->globals->compositor) : NULL;
+    return b && globals_live(b->globals) && b->globals->compositor ? wl_compositor_create_region(b->globals->compositor) : NULL;
 }
 
 void rune_linux_backdrop_add(struct wl_region *region, int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -283,11 +291,11 @@ bool rune_linux_backdrop_ext_create(RuneLinuxBackdrop *b) {
 }
 
 void rune_linux_backdrop_ext_set(RuneLinuxBackdrop *b, struct wl_region *region) {
-    if (b && b->effect) wl_proxy_marshal(b->effect, 1, region);
+    if (b && globals_live(b->globals) && b->effect) wl_proxy_marshal(b->effect, 1, region);
 }
 
 void rune_linux_backdrop_ext_destroy(RuneLinuxBackdrop *b) {
-    if (!b || !b->effect) return;
+    if (!b || !globals_live(b->globals) || !b->effect) return;
     wl_proxy_marshal(b->effect, 0);
     wl_proxy_destroy(b->effect);
     b->effect = NULL;
@@ -300,19 +308,19 @@ bool rune_linux_backdrop_kde_create(RuneLinuxBackdrop *b) {
 }
 
 void rune_linux_backdrop_kde_set(RuneLinuxBackdrop *b, struct wl_region *region) {
-    if (b && b->blur) wl_proxy_marshal(b->blur, 1, region);
+    if (b && globals_live(b->globals) && b->blur) wl_proxy_marshal(b->blur, 1, region);
 }
 
 void rune_linux_backdrop_kde_commit(RuneLinuxBackdrop *b) {
-    if (b && b->blur) wl_proxy_marshal(b->blur, 0);
+    if (b && globals_live(b->globals) && b->blur) wl_proxy_marshal(b->blur, 0);
 }
 
 void rune_linux_backdrop_kde_unset(RuneLinuxBackdrop *b) {
-    if (b && b->blur && b->globals->kde) wl_proxy_marshal(b->globals->kde, 1, b->surface);
+    if (b && globals_live(b->globals) && b->blur && b->globals->kde) wl_proxy_marshal(b->globals->kde, 1, b->surface);
 }
 
 void rune_linux_backdrop_kde_release(RuneLinuxBackdrop *b) {
-    if (!b || !b->blur) return;
+    if (!b || !globals_live(b->globals) || !b->blur) return;
     wl_proxy_marshal(b->blur, 2);
     wl_proxy_destroy(b->blur);
     b->blur = NULL;

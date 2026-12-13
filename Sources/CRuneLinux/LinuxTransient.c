@@ -5,6 +5,7 @@
  * (zxdg_importer_v2 + set_parent_of, then a bounded wl_display.sync to catch an immediate
  * `destroyed`) or parents an in-process toplevel with xdg_toplevel.set_parent, and marks it modal
  * with xdg_wm_dialog_v1, before the window's first buffer commit. */
+#include "RuneLinuxWayland.h"
 #include "CRuneLinux.h"
 #include <SDL2/SDL_syswm.h>
 #include <stdbool.h>
@@ -165,6 +166,7 @@ enum { RequestDestroy = 0, ImporterImport = 1, ImportedSetParentOf = 1, WmDialog
  * use the same object id. A failed connection stays disarmed until shutdown. */
 typedef struct TransientController {
     struct wl_display *display;
+    uint64_t display_generation;
     struct wl_event_queue *queue;
     struct wl_proxy *importer, *wm_dialog;
     bool dead, unavailable;
@@ -197,6 +199,7 @@ static void drop_manager(TransientController *c, bool send) {
 static void mark_dead(TransientController *c) {
     if (!c || c->dead) return;
     c->dead = true;
+    if (!rune_linux_wayland_display_matches(c->display, c->display_generation)) return;
     // The display owner calls this *before* disconnecting. Dispose the local
     // wrappers without emitting a single protocol request and leave a marker.
     for (TransientSlot *slot = slots; slot; slot = slot->next)
@@ -206,7 +209,8 @@ static void mark_dead(TransientController *c) {
 
 static bool drain(TransientController *c) {
     if (!c || c->dead || c->unavailable) return false;
-    if (wl_display_get_error(c->display) || wl_display_dispatch_queue_pending(c->display, c->queue) < 0) {
+    if (!rune_linux_wayland_display_matches(c->display, c->display_generation) || wl_display_get_error(c->display) ||
+        wl_display_dispatch_queue_pending(c->display, c->queue) < 0) {
         mark_dead(c);
         return false;
     }
@@ -214,7 +218,7 @@ static bool drain(TransientController *c) {
 }
 
 static bool flush(TransientController *c) {
-    if (!c || c->dead) return false;
+    if (!c || c->dead || !rune_linux_wayland_display_matches(c->display, c->display_generation)) return false;
     if (wl_display_flush(c->display) >= 0 || errno == EAGAIN) return true;
     mark_dead(c);
     return false;
@@ -241,23 +245,25 @@ static void imported_destroyed(void *data, struct wl_proxy *imported) {
 
 // Dispatch transient notifications while catching an immediate rejection.
 static enum RuneWaylandSyncResult sync_roundtrip(TransientController *c, int timeout_ms) {
-    if (c->dead) return RuneSyncFailed;
+    if (c->dead || !rune_linux_wayland_display_matches(c->display, c->display_generation)) return RuneSyncFailed;
     return rune_wayland_sync_queue(c->display, c->queue, rune_sync_now_ms() + timeout_ms);
 }
 
 static TransientController *controller_for(struct wl_display *display) {
     for (TransientController *c = controllers; c; c = c->next)
-        if (c->display == display) return c;
+        if (c->display == display && rune_linux_wayland_display_matches(c->display, c->display_generation)) return c;
     return NULL;
 }
 
 static TransientController *open_controller(struct wl_display *display) {
-    if (!display) return NULL;
+    if (!rune_linux_wayland_display_alive(display)) return NULL;
     TransientController *c = controller_for(display);
     if (c) return drain(c) ? c : NULL;
     c = calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->display = display;
+    c->display_generation = rune_linux_wayland_bind_display(display);
+    if (!c->display_generation) { free(c); return NULL; }
     c->next = controllers;
     controllers = c;
     if (wl_display_get_error(display)) { mark_dead(c); return NULL; }
@@ -338,7 +344,8 @@ int32_t rune_linux_transient_attach(RuneLinuxWindow *host, int32_t kind, const c
     TransientSlot *slot = slot_for(rune_linux_id(host), true);
     if (!slot) return OutcomeUnsupported;
 #ifdef SDL_VIDEO_DRIVER_WAYLAND
-    if (slot->controller && slot->controller->dead) return OutcomeUnsupported;
+    if (slot->controller && (slot->controller->dead ||
+        !rune_linux_wayland_display_matches(slot->controller->display, slot->controller->display_generation))) return OutcomeUnsupported;
 #endif
     if (slot->outcome != OutcomeNone) return slot->outcome;
     SDL_SysWMinfo parent_info;

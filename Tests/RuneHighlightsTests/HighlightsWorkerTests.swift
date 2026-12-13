@@ -73,6 +73,29 @@ struct HighlightsWorkerTests {
         }
     }
 
+    @Test func duplicateURLsKeepWorkAndChangedURLsRejectStaleReplies() throws {
+        let host = Host()
+        var messages: [UInt32] = []
+        let post: Host.Send = { id, _ in messages.append(id); return true }
+        #expect(host.request(.swift, "let", send: post) == .pending)
+        let first = try #require(messages.first)
+        #expect(!host.setURL("  \n"))
+        #expect(!host.setURL("\n highlights.wasm "))
+        #expect(host.receive(first, bytes: reply(first, []), send: post))
+        #expect(host.request(.swift, "let", send: post) == .settled([]))
+        #expect(host.request(.swift, "var", send: post) == .pending)
+        let old = try #require(messages.last)
+        #expect(host.setURL("  lexer-2.wasm  "))
+        #expect(host.url == "lexer-2.wasm" && host.queuedCount == 0 && host.count == 0)
+        #expect(host.request(.swift, "var", send: post) == .pending)
+        let current = try #require(messages.last)
+        #expect(current != old)
+        #expect(!host.receive(old, bytes: reply(old, []), send: post))
+        #expect(!host.setURL("\tlexer-2.wasm\n"))
+        #expect(host.receive(current, bytes: reply(current, []), send: post))
+        #expect(messages.count == 3)
+    }
+
     @Test func staleAndMalformedResultsNeverRestartAnEndlessJob() throws {
         let host = Host()
         var id: UInt32 = 0

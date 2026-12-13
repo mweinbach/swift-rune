@@ -130,6 +130,7 @@ static void start(Fixture *f, uint32_t id, bool foreign, bool dialog) {
     assert(f->server && wl_client_create(f->server, pair[0]));
     f->client = wl_display_connect_to_fd(pair[1]);
     assert(f->client);
+    assert(rune_linux_wayland_mark_display_live(f->client));
     *f->child = (RuneLinuxWindow){.id = id};
     f->child->native.subsystem = SDL_SYSWM_WAYLAND;
     f->child->native.info.wl.display = f->client;
@@ -166,6 +167,7 @@ static void stop(Fixture *f) {
     wl_proxy_destroy((struct wl_proxy *)f->parent->native.info.wl.xdg_toplevel);
     atomic_store(&f->stop, true);
     assert(!pthread_join(f->thread, NULL));
+    rune_linux_wayland_mark_display_dead(f->client);
     wl_display_disconnect(f->client);
     wl_display_destroy_clients(f->server);
     wl_display_destroy(f->server);
@@ -240,7 +242,20 @@ static void dead_display(bool disconnect_first) {
     }
 }
 
+static void clean_disconnect(void) {
+    Fixture f;
+    start(&f, 1, true, true);
+    assert(attach(&f, "portal-token") == OutcomeApplied);
+    expect(&f, "IPDM");
+    // No protocol error or transient-specific teardown notification.
+    stop(&f);
+    rune_linux_transient_release(f.child);
+    rune_linux_transient_shutdown();
+    assert(!slots && !controllers);
+}
+
 int main(void) {
+    clean_disconnect();
     foreign_and_modal();
     independent_displays();
     dead_display(false);

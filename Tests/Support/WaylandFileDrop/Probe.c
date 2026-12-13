@@ -212,7 +212,7 @@ int main(void) {
     assert(e.token != token);
     rune_mime_free(e.payload);
     start_read(e.offer, 105, 100, 60000);
-    rune_wayland_drop_disconnect(display);
+    rune_wayland_drop_disconnect(display, rune_linux_wayland_bind_display(display));
     end_write();
     take(RuneDropDisconnected);
     assert(!rune_wayland_drop_pending(window_id));
@@ -222,6 +222,7 @@ int main(void) {
     assert(destroyed == 3);
     wl_proxy_destroy((struct wl_proxy *)surface);
     wl_registry_destroy(registry);
+    rune_linux_wayland_mark_display_dead(display);
     wl_display_disconnect(display);
     wl_display_destroy_clients(server);
     wl_display_destroy(server);

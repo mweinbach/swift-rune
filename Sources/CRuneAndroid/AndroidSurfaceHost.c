@@ -813,7 +813,10 @@ JNIEXPORT jdouble JNICALL Java_dev_rune_RuneSurfaceView_nativeDrawFrame(
 
     jlong target = s->frame_target_nanos ? (*env)->GetLongField(env, thiz, s->frame_target_nanos) : 0;
     int64_t previous_target = rune_android_exchange_frame_target(target);
+    RuneAndroidFrameAdmission admission;
+    rune_android_begin_frame(&admission, s->window, s->first_frame.presented);
     double delay = s->callbacks.frame(s->state, w, h, s->density, s->dark);
+    rune_android_end_frame(&admission);
     rune_android_exchange_frame_target(previous_target);
     if (!isfinite(delay)) {
         if (switch_context && previous_context != EGL_NO_CONTEXT) {
@@ -822,23 +825,25 @@ JNIEXPORT jdouble JNICALL Java_dev_rune_RuneSurfaceView_nativeDrawFrame(
         return delay;
     }
 
-    if (!eglSwapBuffers(s->display, s->surface)) {
-        EGLint error = eglGetError();
-        __android_log_print(ANDROID_LOG_ERROR, "SwiftRune", "RuneSurfaceView EGL swap failed (0x%x)", error);
-        release_surface_egl(s);
-        s->first_frame.presented = 0;
-        return rune_android_first_retry(&s->first_frame);
-    }
-
-    rune_android_first_success(&s->first_frame);
-    if (!s->presented) {
-        s->presented = 1;
-        if (s->callbacks.presented) {
-            s->callbacks.presented(s->state);
+    if (!admission.unchanged) {
+        if (!eglSwapBuffers(s->display, s->surface)) {
+            EGLint error = eglGetError();
+            __android_log_print(ANDROID_LOG_ERROR, "SwiftRune", "RuneSurfaceView EGL swap failed (0x%x)", error);
+            release_surface_egl(s);
+            s->first_frame.presented = 0;
+            return rune_android_first_retry(&s->first_frame);
         }
-    }
 
-    if (s->swapped) s->swapped(s->state);
+        rune_android_first_success(&s->first_frame);
+        if (!s->presented) {
+            s->presented = 1;
+            if (s->callbacks.presented) {
+                s->callbacks.presented(s->state);
+            }
+        }
+
+        if (s->swapped) s->swapped(s->state);
+    }
     if (s->callbacks.poll_gpu && s->callbacks.poll_gpu(s->state, 1)) {
         schedule_surface_gpu_poll(s);
     }

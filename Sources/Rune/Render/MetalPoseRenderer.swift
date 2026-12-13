@@ -32,23 +32,51 @@ final class MetalPoseStorage {
     private let ordinary: MTLBuffer
     private let projected: MTLBuffer
     private let runs: [Run]
+    private var captures: [MTLTexture] = []
+    private var captureCommand: MTLCommandBuffer?
     private let dummy: MTLTexture?
     private let needsLCD: Bool
     private var staging: [Scratch]
     private weak var lastCommand: MTLCommandBuffer?
 
     func collectGpuResources(into usage: inout GpuResourceUsage) {
+        for texture in captures { usage.add(texture, to: .layerTargetsLive) }
         usage[.instanceBuffers].add(bytes: UInt64(instances.length))
         usage[.instanceBuffers].add(bytes: UInt64(ordinary.length))
         usage[.instanceBuffers].add(bytes: UInt64(projected.length))
         for scratch in staging { usage[.instanceBuffers].add(bytes: UInt64(scratch.buffer.length)) }
     }
 
-    init?(_ input: PoseArmInput, engine: RenderFrameEngine, format: MTLPixelFormat) throws {
+    var targetsReady: Bool { captureCommand?.status != .error }
+
+    init?(_ input: PoseArmInput, engine: RenderFrameEngine, format: MTLPixelFormat,
+          queue: MTLCommandQueue) throws {
         let device = engine.device
         let uploader = engine.uploader
         let frame = input.frame
         let plan = input.plan
+        guard let scopes = PoseLayerCapture.plan(input) else { return nil }
+        var stationary: [Int: MTLTexture] = [:]
+        if scopes.contains(where: { $0.rect != .zero }) {
+            guard let command = queue.makeCommandBuffer() else { return nil }
+            command.label = "Rune stationary pose layers"
+            // Capture the final appearance including nested opacity and
+            // masks. The frame queue orders these writes before sampling.
+            for scope in scopes where scope.rect != .zero {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
+                    width: Int(scope.rect.z), height: Int(scope.rect.w), mipmapped: false)
+                desc.usage = [.renderTarget, .shaderRead]
+                desc.storageMode = .private
+                guard let target = device.makeTexture(descriptor: desc) else { return nil }
+                target.label = "Rune stationary chrome"
+                try engine.draw(frame: scope.crop(frame), into: target, commandBuffer: command,
+                                surfaceRenderer: nil, hook: nil, backdropHook: nil).get()
+                stationary[scope.range.lowerBound] = target
+                captures.append(target)
+            }
+            command.commit()
+            captureCommand = command
+        }
         let byteSource = frame.srgbBlend && (format == .bgra8Unorm || format == .rgba8Unorm)
         let globals = RenderGlobals(viewport: SIMD2(Float(frame.width), Float(frame.height)),
                                     flags: SIMD4(frame.srgbBlend ? 1 : 0, byteSource ? 1 : 0,
@@ -98,7 +126,9 @@ final class MetalPoseStorage {
         }
 
         var batches: [Run] = []
+        var scopeIndex = 0, skipThrough = 0
         for (span, bind) in uploader.imageBatches {
+            if span.upperBound <= skipThrough { continue }
             let image: MTLTexture
             let glyph: MTLTexture
             switch bind {
@@ -111,14 +141,36 @@ final class MetalPoseStorage {
                 glyph = glyphs[resolved]
                 image = images[0]
             }
-            var index = span.lowerBound
+            var index = max(span.lowerBound, skipThrough)
             while index < span.upperBound {
                 let start = index
+                if scopeIndex < scopes.count, start == scopes[scopeIndex].range.lowerBound {
+                    let scope = scopes[scopeIndex]
+                    scopeIndex += 1
+                    index = scope.range.upperBound + 1
+                    skipThrough = index
+                    if scope.rect == .zero { continue }
+                    guard let texture = stationary[start] else { return nil }
+                    // A normal KIND_LAYER composite samples premultiplied
+                    // data directly, preserving the resolved alpha edges.
+                    var quad = RenderInstance(rect: scope.rect, fill: SIMD4(repeating: 1),
+                                              params: SIMD4(0, KIND_LAYER, 0, 0))
+                    withUnsafeBytes(of: &quad) { bytes in
+                        vertices.contents().advanced(by: start * InstanceBytes.stride)
+                            .copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+                    }
+                    let pipeline = try engine.pipelineFor(format: format, additive: false, springs: false)
+                    batches.append(Run(span: start..<(start + 1), moving: false, glyphs: glyphs[0],
+                                       images: texture, extended: false, pipeline: pipeline))
+                    continue
+                }
                 let moving = index >= plan.retainedStart && index < plan.retainedEnd
                 let extended = frame.instances[index].needsExtendedPaint
                 let limit = index < plan.prefixEnd ? Int(plan.prefixEnd)
                     : moving ? Int(plan.retainedEnd) : span.upperBound
-                let end = min(span.upperBound, limit)
+                let stationaryStart = scopeIndex < scopes.count ? scopes[scopeIndex].range.lowerBound : span.upperBound
+                let end = min(span.upperBound, limit, stationaryStart)
+                guard end > index else { return nil }
                 while index < end && frame.instances[index].needsExtendedPaint == extended { index += 1 }
                 let pipeline = extended
                     ? try engine.extendedPaintPipeline(format: format, additive: false, springs: false) : standard
@@ -127,6 +179,7 @@ final class MetalPoseStorage {
             }
         }
 
+        guard scopeIndex == scopes.count else { return nil }
         self.format = format
         generation = uploader.bindingGeneration
         instances = vertices
@@ -143,6 +196,11 @@ final class MetalPoseStorage {
         guard target.pixelFormat == format, target.width == frame.width, target.height == frame.height,
               !needsLCD || clear.w >= 1, command.commandQueue.device === engine.device,
               let index = staging.firstIndex(where: { $0.available }) else { return false }
+        if let capture = captureCommand {
+            guard capture.status != .error else { return false }
+            if capture.status == .completed { captureCommand = nil }
+            else if capture.commandQueue !== command.commandQueue || command.status != .notEnqueued { return false }
+        }
         frame.pinImagesForSubmit(command)
         if let last = lastCommand, last !== command {
             guard last.commandQueue === command.commandQueue, last.status != .notEnqueued,
@@ -227,7 +285,7 @@ final class MetalPoseStorage {
 
 extension MetalRenderer: PoseRenderer {
     func poseResourcesMatch(_ layout: ArmedGpuLayout) -> Bool {
-        guard let storage = metalPose, renderEngine.springBindings == nil,
+        guard let storage = metalPose, storage.targetsReady, renderEngine.springBindings == nil,
               UInt64(storage.format.rawValue) == layout.format,
               storage.generation == renderEngine.uploader.bindingGeneration else { return false }
         return drawingPoseFormat == nil || drawingPoseFormat == storage.format
@@ -240,7 +298,8 @@ extension MetalRenderer: PoseRenderer {
             : (input.frame.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb))
         do {
             try MetalTextureLimits.validate(input.frame, viewport: nil, on: device)
-            guard let storage = try MetalPoseStorage(input, engine: engine, format: format) else { return nil }
+            guard let storage = try MetalPoseStorage(input, engine: engine, format: format,
+                                                     queue: commandQueue) else { return nil }
             engine.releaseDamageRetained()
             metalPose = storage
             return UInt64(format.rawValue)

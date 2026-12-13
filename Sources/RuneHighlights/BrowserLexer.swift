@@ -5,7 +5,6 @@ import CRuneDesktopText
 // A browser reactor and the loader attached to its memory run on one thread.
 nonisolated(unsafe) private var generation: UInt64 = 0
 nonisolated(unsafe) private var moduleGeneration: UInt64 = 0
-nonisolated(unsafe) private var currentURL: String?
 nonisolated(unsafe) private let worker = HighlightsWorker()
 nonisolated(unsafe) private var readyWaker: (@Sendable () -> Void)?
 
@@ -62,15 +61,11 @@ func browserHighlights(_ language: Language, _ source: String) -> HighlightsWork
 /// request. Native applications already have all lexers locally.
 public func setWebHighlightsURL(_ url: String) {
     #if os(WASI) && RUNE_BROWSER_ASSETS
-    var bytes = Array(url.utf8)
-    guard let length = Int32(exactly: bytes.count) else { return }
-    if currentURL?.utf8.elementsEqual(url.utf8) != true {
-        currentURL = url
-        worker.reset()
-        moduleGeneration &+= 1
-    }
+    guard worker.setURL(url) else { return }
+    moduleGeneration &+= 1
+    var bytes = Array(worker.url.utf8)
     _ = bytes.withUnsafeMutableBufferPointer {
-        rune_browser_highlights(0, 21, 0, 0, 0, $0.baseAddress, length)
+        rune_browser_highlights(0, 21, 0, 0, 0, $0.baseAddress, Int32($0.count))
     }
     #endif
 }

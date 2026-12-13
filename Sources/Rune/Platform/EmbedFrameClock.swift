@@ -69,6 +69,7 @@ extension EmbedFrameClock {
     func presentLayer<Frame, Drawable>(
         health: EmbedSurfaceHealth,
         step: () -> Frame,
+        unchanged: (_ frame: Frame) -> Bool = { _ in false },
         configure: (_ frame: Frame?, _ release: () -> Void) -> Bool,
         acquire: () -> AndroidSurfaceAcquire<Drawable>,
         present: (Frame, Drawable) -> EmbedPresentation
@@ -88,6 +89,9 @@ extension EmbedFrameClock {
             if let drawable { return present(frame, drawable) }
         } else {
             frame = FrameStageEmitter.withStage(.runtime, step)
+            // Opt-in hosts can prove the same pixels, format and blend only
+            // on a healthy surface. Never skip a recovery probe above.
+            if unchanged(frame) { return .unchanged }
             guard configure(frame, {}) else { return .missed(.unconfigured, stepped: true) }
         }
         switch measureAcquire(acquire) {

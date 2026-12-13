@@ -199,3 +199,43 @@ test('idle drops CPU shadows, retains visible runs, then re-seeds changed GPU re
     scene.instances[3*32] += 1;
     assert.equal(flush(),16*24+64);
 });
+
+test('browser wide writes bridge only interior compact runs within the per-span byte budget', () => {
+    function collect(count, holes) {
+        const writes = [];
+        wideWrites([{start: 0, end: count}], [], holes.map(([start, end]) => ({start, end})), count,
+            (start, end) => writes.push([start, end]), true);
+        return writes;
+    }
+    assert.deepEqual(collect(400, [[20,40], [120,160], [260,280]]), [[0,400]]);
+    assert.deepEqual(collect(256, [[20,84]]), [[0,256]]);
+    assert.deepEqual(collect(400, [[20,85]]), [[0,20], [85,400]]);
+    assert.deepEqual(collect(256, [[0,30], [60,80], [226,256]]), [[30,226]]);
+    assert.deepEqual(collect(200, [[20,50], [90,120], [150,180]]), [[0,90], [120,150], [180,200]]);
+    const holes = Array.from({length: 100}, (_, i) => [10 + i * 80, 74 + i * 80]);
+    const writes = collect(9000, holes);
+    assert.equal(writes.length, 97);
+    assert.equal(writes.reduce((sum, [a, b]) => sum + b - a, 0), 9000 - 100 * 64 + 256);
+    assert.deepEqual(collect(100, [[0,100]]), []);
+    assert.deepEqual(collect(0, []), []);
+    assert.deepEqual(collect(400, [[10,42], [42,80]]), [[0,10], [80,400]]);
+});
+
+test('mixed browser uploads send one wide range and still submit compact glyphs', () => {
+    const scene = {instances: glyphs(256), count: 256};
+    for (let i = 0; i < 256; i++) {
+        if (i < 20 || i >= 84) scene.instances[i * 32 + 17] = 0;
+    }
+    let compactCount = 0;
+    const driver = {compactGlyphsEnabled: true, syncCompact(next) {
+        compactCount = next.glyphCount;
+        return true;
+    }};
+    const state = new RuneInstanceUploads(), writes = [];
+    state.prepare(scene, true, (start, end) => writes.push([start, end]), driver);
+    assert.equal(compactCount, 64);
+    assert.deepEqual(writes, [[0,256]]);
+    writes.length = 0;
+    state.prepare(scene, false, (start, end) => writes.push([start, end]), driver);
+    assert.deepEqual(writes, []);
+});

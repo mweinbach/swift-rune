@@ -850,6 +850,11 @@ enum DesktopWindowGroup {
                 slot.handle.unbind()
                 slot.session.finish(deliverQuit: false)
             }
+            #if os(Linux)
+            // All window registrations are now closed. Let the D-Bus worker
+            // finish unregistering them before the desktop backend exits.
+            rune_linux_menu_shutdown()
+            #endif
             // WGL workers await a surface adoption or cancellation signal
             // sent by finish(). Joining them before that signal deadlocks.
             RuneStartup.shutdownWindowGPU()

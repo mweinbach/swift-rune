@@ -124,6 +124,8 @@ bool popup_wl_connect(RuneLinuxPopupGroup *group, const SDL_SysWMinfo *info) {
     if (!wl) return false;
     group->wl = wl;
     wl->display = info->info.wl.display;
+    wl->display_generation = rune_linux_wayland_bind_display(wl->display);
+    if (!wl->display_generation) return false;
     wl->owner = info->info.wl.surface;
     if (!wl->display || !wl->owner) return false;
     wl->queue = wl_display_create_queue(wl->display);
@@ -151,6 +153,11 @@ bool popup_wl_connect(RuneLinuxPopupGroup *group, const SDL_SysWMinfo *info) {
 void popup_wl_disconnect(RuneLinuxPopupGroup *group) {
     struct PopupWaylandGroup *wl = group->wl;
     if (!wl) return;
+    if (!popup_wl_alive(wl)) {
+        popup_wl_seat_close(group);
+        free(wl);
+        return;
+    }
     if (wl->registrySync) wl_callback_destroy(wl->registrySync);
     popup_wl_seat_close(group);
     drop_proxy(wl, wl->fractional);
@@ -164,7 +171,7 @@ void popup_wl_disconnect(RuneLinuxPopupGroup *group) {
 }
 
 void popup_wl_pump(RuneLinuxPopupGroup *group) {
-    if (group->wl->display_dead) return;
+    if (group->wl->display_dead || !popup_wl_alive(group->wl)) return;
     popup_wl_sync_inputs(group);
     if (!dispatch(group->wl, NULL, 0)) {
         if (wl_display_get_error(group->wl->display)) popup_wl_abandon(group);
@@ -296,7 +303,7 @@ RuneLinuxPopupResult popup_wl_open(RuneLinuxPopup *popup, const RuneLinuxPopupPl
                                    const RuneLinuxPopupInput *grab) {
     RuneLinuxPopupGroup *group = popup->group;
     struct PopupWaylandGroup *wl = group->wl;
-    if (wl->display_dead) return RunePopupBackendFailed;
+    if (wl->display_dead || !popup_wl_alive(wl)) return RunePopupBackendFailed;
     popup_wl_sync_inputs(group);
     if (!wl->ready && !dispatch(wl, NULL, 250)) return RunePopupBackendFailed;
     if (!wl->compositor || !wl->shell) return RunePopupNoProtocol;
@@ -370,7 +377,7 @@ RuneLinuxPopupResult popup_wl_open(RuneLinuxPopup *popup, const RuneLinuxPopupPl
 RuneLinuxPopupResult popup_wl_move(RuneLinuxPopup *popup, const RuneLinuxPopupPlacement *placement,
                                    uint32_t token) {
     struct PopupWayland *p = popup->wl;
-    if (!p || popup->group->wl->display_dead) return RunePopupBackendFailed;
+    if (!p || popup->group->wl->display_dead || !popup_wl_alive(popup->group->wl)) return RunePopupBackendFailed;
     if (wl_proxy_get_version(popup->group->wl->shell) < 3) return RunePopupNoReposition;
     float scale = placement->scale;
     if (!isfinite(scale) || scale <= 0) return RunePopupBadGeometry;
@@ -394,7 +401,7 @@ static void frame_ready(void *data, struct wl_callback *frame, uint32_t time) {
 
 bool popup_wl_frame(RuneLinuxPopup *popup) {
     struct PopupWayland *p = popup->wl;
-    if (p->frame || popup->group->wl->display_dead) return false;
+    if (p->frame || popup->group->wl->display_dead || !popup_wl_alive(popup->group->wl)) return false;
     p->frame = wl_surface_frame(p->surface);
     if (!p->frame) return false;
     static const struct wl_callback_listener listener = { frame_ready };
@@ -418,13 +425,20 @@ bool popup_wl_frame(RuneLinuxPopup *popup) {
 void popup_wl_cancel_frame(RuneLinuxPopup *popup) {
     struct PopupWayland *p = popup->wl;
     if (!p || !p->frame) return;
-    wl_callback_destroy(p->frame);
+    if (popup_wl_alive(popup->group->wl)) wl_callback_destroy(p->frame);
     p->frame = NULL;
     popup->waiting = false;
 }
 
 void popup_wl_close(RuneLinuxPopup *popup) {
     struct PopupWaylandGroup *wl = popup->group->wl;
+    if (!popup_wl_alive(wl)) {
+        // The surface and callback are borrowed from the retired display.
+        free(popup->wl);
+        popup->wl = NULL;
+        popup->waiting = false;
+        return;
+    }
     if (!wl->display_dead && wl_display_get_error(wl->display)) popup_wl_abandon(popup->group);
     popup_wl_sync_inputs(popup->group);
     struct PopupWayland *p = popup->wl;

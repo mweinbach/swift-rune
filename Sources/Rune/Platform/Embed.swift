@@ -8,6 +8,12 @@ import QuartzCore
 #endif
 
 extension Runtime {
+    /// A quiet display list can still have work queued by stepping the app.
+    var embeddedFrameNeedsTick: Bool {
+        isAnimating || isStale || hasPendingInput || hasPendingFrameCaptures ||
+            livePending || textSystem.asyncFallbacksReady
+    }
+
     /// Reclaim host storage before invoking either hook. Even a hidden host
     /// must give the app an opportunity to release its own cached data.
     @discardableResult
@@ -78,6 +84,7 @@ public struct EmbedFrame: Sendable, Equatable {
 
 enum EmbedPresentation {
     case presented
+    case unchanged
     case missed(EmbedSurfaceMissed, stepped: Bool = false)
 }
 
@@ -504,6 +511,10 @@ public final class LayerHost<State> {
                 drew = true
                 hasRenderedFirstFrame = true
                 runtime.finishEmbeddedColdTrim(releaseSurfaces: releaseSpare)
+            case .unchanged:
+                // The runtime stepped, but surface health, submission timing
+                // and post-present callbacks belong to the last actual swap.
+                hasRenderedFirstFrame = true
             case .missed(let reason, let stepped):
                 retry = surfaceHealth.step(.missed(reason))
                 if !stepped && !frameTiming.stepped { _ = runtime.coveredWake(at: now) }
@@ -511,8 +522,7 @@ public final class LayerHost<State> {
         }
         if !shouldDraw || !frameTiming.flushed { runtime.flushEmbeddedRequests(at: now) }
         scheduledWake = runtime.nextWakeDeadline(after: now)
-        let keepTicking = retry || runtime.isAnimating || runtime.hasPendingCommit || runtime.hasPendingInput
-            || runtime.livePending || runtime.textSystem.asyncFallbacksReady || nativeCompositor?.isAnimating == true
+        let keepTicking = retry || runtime.embeddedFrameNeedsTick || nativeCompositor?.isAnimating == true
         let elapsed = RuneExecutionContext.uptimeNanoseconds &- startNs
         return EmbedFrame(
             drew: drew, animating: keepTicking, wakeAfterSecs: scheduledWake.map { max(0, $0 - now) },

@@ -4,26 +4,19 @@ import Foundation
 /// Each Android page owns its paint caches. Changing pages can leave the same
 /// EGL surface attached, but no pixels in that surface belong to the new page.
 extension AndroidTypedPage {
-    func render(on renderer: PortableGLRenderer, at time: Double) throws -> Bool {
+    @MainActor
+    func render(on renderer: PortableGLRenderer, at time: Double,
+                admission: AndroidFrameAdmission = .init(), displayHz: () -> Float = { 0 }) throws -> Bool {
         guard let runtime = underlyingRuntime else { return false }
         if runtime.takeReleaseDamageCopy() {
             renderer.forgetFrameDamage()
             renderer.releaseDamageCopy()
         }
-        runtime.setCaptureHosted(true)
-        renderer.setFrameWake(runtime.waker)
-        let start = ProcessInfo.processInfo.systemUptime
-        let frame = renderer.frame(runtime, at: time)
-        let updateMS = (ProcessInfo.processInfo.systemUptime - start) * 1000
-        let activity = frame.compositorActivity(pageCompositor)
-        try renderer.draw(frame, compositor: pageCompositor, runtime: runtime, at: time,
-                          updateMilliseconds: updateMS, activity: activity)
-        runtime.capturePresentedGL(frame, resolve: renderer.resolver)
-        runtime.recordPresentedDamage(activity.presentedDamage(renderer.presentedDamageRects()))
-        let delivered = runtime.serviceGpuResources(renderer, at: time)
-        notifyReadyAfterDraw()
-        return delivered || runtime.hasCaptureAnswers || runtime.isAnimating || pageCompositor?.isAnimating == true
-            || runtime.hasPendingCommit || runtime.poll != nil
+        try admission.render(on: renderer, runtime: runtime, compositor: pageCompositor, at: time, displayHz: displayHz)
+        let delivered = !admission.skipped && runtime.serviceGpuResources(renderer, at: time)
+        if !admission.skipped { notifyReadyAfterDraw() }
+        return delivered || runtime.hasCaptureAnswers || runtime.embeddedFrameNeedsTick ||
+            pageCompositor?.isAnimating == true || runtime.poll != nil
     }
 }
 #endif
@@ -40,8 +33,8 @@ private protocol AndroidDrawableSource {
 private protocol AndroidPageDrawing: AnyObject {
     var page: any AndroidPage { get }
     var renderer: PortableGLRenderer? { get set }
-    var needsPostSwapTrim: Bool { get }
-    func finishPresentedTrim()
+    var admission: AndroidFrameAdmission? { get }
+    func finishPresentation()
     func activate()
     func deactivate()
     func draw(activity: UnsafeMutableRawPointer, time: Double, timeScale: Double) throws -> Double
@@ -136,9 +129,11 @@ private final class AndroidPageTarget<State>: AndroidPageDrawing {
         semantics?.setSelectionExposure(focused: value)
     }
 
-    var needsPostSwapTrim: Bool { semantics != nil && runtime.companions.coldTrim }
+    var admission: AndroidFrameAdmission? { semantics?.admission }
 
-    func finishPresentedTrim() {
+    func finishPresentation() {
+        admission?.swapped()
+        guard runtime.companions.coldTrim else { return }
         runtime.finishEmbeddedColdTrim {
             if let renderer { runtime.trimEmbeddedSpareLayers(renderer) }
         }
@@ -155,10 +150,7 @@ private final class AndroidPageTarget<State>: AndroidPageDrawing {
         }
         guard let renderer else { throw PortableGLRenderer.RenderError("Rune GLES renderer is unavailable") }
         runtime.setGpuResourcesHosted(true)
-        let start = ProcessInfo.processInfo.systemUptime
-        semantics.startWork(at: start)
-        let animating = try typed.render(on: renderer, at: time)
-        semantics.reportWork(since: start)
+        let animating = try typed.render(on: renderer, at: time, admission: semantics.admission) { semantics.displayHz }
         semantics.playHaptics(runtime.takeHaptics())
         androidOpenLinks(runtime, activity: activity)
         semantics.setSelectionExposure(attached: true)
@@ -178,7 +170,14 @@ private final class AndroidPageTarget<State>: AndroidPageDrawing {
     }
 
     func motion(_ event: AndroidMotionEvent, at time: Double) {
-        if event.action == .down { semantics?.startWork(at: ProcessInfo.processInfo.systemUptime) }
+        let now = ProcessInfo.processInfo.systemUptime
+        let active = runtime.touchGestureActive
+        if event.action == .down || event.action == .scroll { admission?.performance.gestureWake(at: now) }
+        defer {
+            if !active, event.pointerKind == .touch, runtime.touchGestureActive {
+                admission?.performance.gestureStart(at: now)
+            }
+        }
         if event.pointerKind == .touch {
             let finger = UInt64(UInt32(bitPattern: event.pointerId))
             if event.action == .down { heldFingers.insert(finger) }
@@ -234,7 +233,7 @@ final class AndroidActivityFrames {
     private var targets: [ObjectIdentifier: any AndroidPageDrawing] = [:]
     private var front: (any AndroidPageDrawing)?
     // The stack can pop or replace the drawn page before eglSwapBuffers.
-    private weak var trimOnSwap: (any AndroidPageDrawing)?
+    private weak var presenting: (any AndroidPageDrawing)?
     private var keyboard = AndroidHardwareKeyboard()
     private var consumedBack = false
     private var requestedTransparency = false
@@ -370,19 +369,23 @@ final class AndroidActivityFrames {
         _ = MainQueueDispatcher.shared.drain()
         let density = scale.isFinite && scale > 0 ? scale : 1
         let viewport = Vec2(Float(width) / density, Float(height) / density)
-        if pages.env.viewport != viewport || pages.env.scale != density { pages.setViewport(viewport, scale: density) }
+        let resizing = pages.env.viewport != viewport || pages.env.scale != density
+        if resizing { pages.setViewport(viewport, scale: density) }
         if pages.env.dark != (darkOverride ?? dark) { pages.setDark(darkOverride ?? dark) }
         if channel.peer == nil {
             pages.setTextScale(AndroidMachine.sanitizeTextScale(rune_android_activity_font_scale(activity)))
         }
         pages.setFrameTime(time)
         pages.receiveFrameCaptures()
-        pages.pump()
+        var changed = pages.pump()
         if let inspector {
             inspector.pump(pages.inspectionPages())
-            pages.pump()
+            changed = pages.pump() || changed
         }
         selectFront()
+        let now = ProcessInfo.processInfo.systemUptime
+        if changed { front?.admission?.performance.gestureStart(at: now) }
+        if resizing { front?.admission?.performance.workloadSpike(at: now) }
         collectHiddenPages()
         if let key = front?.page.key, let inspector {
             let sampled = inspector.frameTime(key: key, proposed: time, scale: timeScale)
@@ -393,26 +396,27 @@ final class AndroidActivityFrames {
     }
 
     func frameSwapped() {
-        guard let target = trimOnSwap else { return }
-        trimOnSwap = nil
-        target.finishPresentedTrim()
+        guard let target = presenting else { return }
+        presenting = nil
+        target.finishPresentation()
     }
 
     func render(at time: Double) throws -> Double {
-        trimOnSwap = nil
+        presenting = nil
         guard let front else { return -1 }
         if front.renderer == nil, let ready = preparedRenderer {
             front.renderer = ready
             preparedRenderer = nil
         }
         let delay = try front.draw(activity: activity, time: time, timeScale: timeScale)
-        if front.needsPostSwapTrim { trimOnSwap = front }
+        if front.admission?.skipped == false { presenting = front }
         if let inspector {
             pages.receiveFrameCaptures()
             inspector.pump(pages.inspectionPages())
         }
         if pages.pump() {
             selectFront()
+            self.front?.admission?.performance.gestureStart(at: ProcessInfo.processInfo.systemUptime)
             return 0
         }
         return delay
@@ -468,7 +472,7 @@ final class AndroidActivityFrames {
 
     func releaseGPU(_ contextCurrent: Bool) {
         pendingTrim = nil
-        trimOnSwap = nil
+        presenting = nil
         for target in targets.values { target.releaseGPU(contextCurrent: contextCurrent) }
         if contextCurrent { preparedRenderer?.close() } else { preparedRenderer?.abandon() }
         preparedRenderer = nil

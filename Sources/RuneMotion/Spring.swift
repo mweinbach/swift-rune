@@ -11,16 +11,15 @@ public struct Spring: Sendable, Hashable, Codable {
 
     public init(duration: Float = 0.5, bounce: Float = 0.0) {
         self.duration = max(duration, 1e-6)
-        self.bounce = bounce.clamped(to: -0.999...0.999)
+        // Preserve the whole open interval, including very overdamped
+        // springs. Keep the Swift clamping fallback for invalid input.
+        self.bounce = bounce > -1 && bounce < 1 ? bounce : bounce.clamped(to: -0.999...0.999)
     }
 
     /// Validate an untrusted duration and bounce without silently clamping either value.
     public static func tryNew(duration: Float, bounce: Float = 0) -> Spring? {
         guard duration >= 1e-6, duration < 1e4, bounce > -1, bounce < 1 else { return nil }
-        // The original Swift initializer clamps bounce more tightly for authored animations.
-        var spring = Spring(duration: duration)
-        spring.bounce = bounce
-        return spring
+        return Spring(duration: duration, bounce: bounce)
     }
 
     public static func tryFromResponse(_ response: Float, dampingFraction: Float) -> Spring? {
@@ -93,7 +92,8 @@ public struct Spring: Sendable, Hashable, Codable {
         } else {
             bounce = (1.0 / z) - 1.0
         }
-        return Spring(duration: duration, bounce: bounce)
+        // Ratio conversion has its own bound, matching tryFromOmegaZeta.
+        return Spring(duration: duration, bounce: bounce.clamped(to: -0.999...0.999))
     }
 
     /// SwiftUI `.spring(response:dampingFraction:)`: `omega = 2*pi / response`, `zeta = dampingFraction`.

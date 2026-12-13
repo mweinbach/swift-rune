@@ -588,6 +588,11 @@ void popup_wl_seat_removed(RuneLinuxPopupGroup *group, uint32_t name) {
     if (!*link) return;
     Seat *seat = *link;
     *link = seat->next;
+    if (!popup_wl_alive(group->wl)) {
+        free_keys(seat);
+        free(seat);
+        return;
+    }
     capabilities(seat, seat->seat, 0);
     if (!group->wl->display_dead && wl_seat_get_version(seat->seat) >= 5) wl_seat_release(seat->seat);
     else wl_seat_destroy(seat->seat);

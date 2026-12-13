@@ -15,7 +15,7 @@ svc=Sources/CRuneDesktopServices
 "${CC:-clang}" -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -Wl,--gc-sections \
     -I"$svc/include" -ISources/CRuneLinux/include -ISources/CRuneLinux -ISources/CRuneNotify/include \
     -ISources/CRuneGPUSelection/include \
-    Sources/CRuneLinux/{LinuxOverlay,RuneLinux,LinuxWaylandTextInput,X11Pointer,X11ResizeSync}.c \
+    Sources/CRuneLinux/{LinuxOverlay,RuneLinux,WaylandDisplay,LinuxWaylandTextInput,X11Pointer,X11ResizeSync}.c \
     Sources/CRuneGPUSelection/LinuxDevice.c "$svc"/{linux_drag,x11_drag,LinuxOverlayDrop,storage}.c \
     Tests/Support/LinuxOverlay/WaylandDrag.c \
     $(pkg-config --cflags --libs gtk+-3.0 sdl2 egl gl xi xext x11 wayland-client wayland-egl xtst) \

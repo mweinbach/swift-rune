@@ -32,7 +32,7 @@ static RuneLinuxPopupGroup *input_group(uint32_t window_id) {
     if (!group || !group->wayland || group->disconnected || group->window != window ||
         group->id != window_id || !group->wl) return NULL;
     struct PopupWaylandGroup *wl = group->wl;
-    if (wl_display_get_error(wl->display) ||
+    if (!popup_wl_alive(wl) || wl_display_get_error(wl->display) ||
         wl_display_dispatch_queue_pending(wl->display, wl->queue) < 0) return NULL;
     return group;
 }

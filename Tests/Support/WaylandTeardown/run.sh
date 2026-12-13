@@ -5,5 +5,5 @@ root="$(cd "$here/../../.." && pwd)"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -pthread -I "$root/Sources/CRuneLinux" \
-    "$here/Probe.c" -o "$scratch/probe" $(pkg-config --cflags --libs wayland-client)
+    -I "$root/Sources/CRuneLinux/include" "$here/Probe.c" "$root/Sources/CRuneLinux/WaylandDisplay.c" -o "$scratch/probe" $(pkg-config --cflags --libs wayland-client)
 timeout 10 "$scratch/probe"

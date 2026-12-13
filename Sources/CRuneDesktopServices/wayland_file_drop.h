@@ -14,5 +14,5 @@ void rune_wayland_drop_leave(uint32_t window);
 void rune_wayland_drop_motion(uint32_t window, float x, float y);
 void rune_wayland_drop_receive(uint32_t window);
 void rune_wayland_drop_action(struct wl_data_offer *, uint32_t action, int is_mask);
-void rune_wayland_drop_disconnect(struct wl_display *display);
+void rune_wayland_drop_disconnect(struct wl_display *display, uint64_t generation);
 #endif

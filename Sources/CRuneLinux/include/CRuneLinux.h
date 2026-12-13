@@ -23,6 +23,7 @@ void rune_linux_heap_release(void *ptr);
 int rune_linux_heap_trim(void);
 
 typedef struct RuneLinuxWindow RuneLinuxWindow;
+#include "RuneLinuxMenu.h"
 /* Optional output-membership watch on the SDL event thread. */
 typedef struct RuneWaylandGeometry RuneWaylandGeometry;
 RuneWaylandGeometry *rune_linux_geometry_watch(RuneLinuxWindow *host);
@@ -327,5 +328,6 @@ void rune_linux_transient_shutdown(void);
 #include "RuneLinuxActivationToken.h"
 #include "RuneLinuxApplicationBus.h"
 #include "RuneLinuxFlash.h"
+#include "RuneLinuxWayland.h"
 
 #include "RuneLinuxPopup.h"

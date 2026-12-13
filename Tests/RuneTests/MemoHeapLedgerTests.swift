@@ -130,6 +130,37 @@ import Testing
         #expect(calls == 0)
     }
 
+    @Test(arguments: [false, true])
+    func nestedRootChargesSharedStorageOnceAndCountsOverrides(asChild: Bool) {
+        func measured(length: Int, innerAction: Bool, outerAction: Bool, replacement: Int? = nil)
+            -> (bytes: Int, closures: Int) {
+            let cache = MemoCache()
+            MemoScope.enter(cache: cache, envHash: 0) {
+                let _: El<Void> = memo("outer", deps: 0) {
+                    var node: El<Void> = memo("inner", deps: 0) {
+                        let leaf: El<Void> = text(String(repeating: "a", count: length))
+                        return innerAction ? leaf.onPress { _ in } : leaf
+                    }
+                    if let replacement { node.plainText = String(repeating: "b", count: replacement) }
+                    if outerAction { node = node.onPress { _ in } }
+                    return asChild ? col().child(node) : node
+                }
+            }
+            return (cache.liveBytes, cache.liveClosureBytes)
+        }
+        let baseline = measured(length: 1_024, innerAction: true, outerAction: false)
+        let shared = measured(length: 4_096, innerAction: true, outerAction: false)
+        let replaced = measured(length: 4_096, innerAction: true, outerAction: false, replacement: 2_048)
+        let overridden = measured(length: 4_096, innerAction: true, outerAction: true)
+        let outer = measured(length: 4_096, innerAction: false, outerAction: true)
+        #expect(shared.bytes - baseline.bytes == 3_072)
+        #expect(replaced.bytes - shared.bytes == 2_048)
+        #expect(shared.closures > 0 && replaced.closures == shared.closures)
+        #expect(outer.closures == shared.closures)
+        #expect(overridden.closures == 2 * shared.closures)
+        #expect(overridden.bytes - shared.bytes == MemoryLayout<ElementHandlers<Void>>.stride + shared.closures)
+    }
+
     @Test func enclosingMemoDoesNotChargeAnInnerHandlerTwice() {
         func make(_ nested: Bool) -> Runtime<Void> {
             Runtime(state: (), viewport: Vec2(90, 40)) { _, _ in

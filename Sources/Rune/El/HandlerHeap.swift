@@ -39,7 +39,8 @@ struct HandlerHeap {
     /// on nodes with no ElementHandlers box. Share the pointer census with
     /// the regular fields, including callbacks shared by multiple drop types.
     mutating func include<State>(_ data: ElColdData<State>) {
-        if let box = data.handlersBox { include(box) }
+        if !data.memoShared.contains(.handlers), let box = data.handlersBox { include(box) }
+        guard !data.memoShared.contains(.extras) else { return }
         let extras = data.runtimeExtras
         guard !extras.isEmpty else { return }
         for (key, value) in extras {

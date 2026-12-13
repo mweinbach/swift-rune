@@ -10,7 +10,7 @@ if [[ $# -eq 0 ]]; then
     "${CC:-clang}" -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -Wl,--gc-sections \
         -ISources/CRuneLinux/include -ISources/CRuneLinux -ISources/CRuneNotify/include \
         -ISources/CRuneGPUSelection/include \
-        Sources/CRuneLinux/{LinuxSessionLock,LinuxOverlay,RuneLinux,LinuxWaylandTextInput,X11Pointer,X11ResizeSync}.c \
+        Sources/CRuneLinux/{LinuxSessionLock,LinuxOverlay,RuneLinux,WaylandDisplay,LinuxWaylandTextInput,X11Pointer,X11ResizeSync}.c \
         Sources/CRuneGPUSelection/LinuxDevice.c Tests/Support/LinuxOverlay/"$fixture".c \
         $(pkg-config --cflags --libs gtk+-3.0 sdl2 egl gl xi xext x11 wayland-client wayland-egl) \
         -lm -ldl -o "$tmp/probe"

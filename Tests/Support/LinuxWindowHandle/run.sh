@@ -22,14 +22,14 @@ clang -std=c11 -Wall -Wextra -Werror -I "$root/Sources/CRuneDesktopServices/incl
     $(pkg-config --cflags --libs wayland-client) -o "$scratch/WaylandPointer"
 "$scratch/WaylandPointer"
 clang -std=c11 -Wall -Wextra -Werror -I "$root/Sources/CRuneLinux/include" \
-    "$here/WaylandTextInput.c" $(pkg-config --cflags --libs sdl2 wayland-client wayland-server) \
+    "$here/WaylandTextInput.c" -pthread "$root/Sources/CRuneLinux/WaylandDisplay.c" $(pkg-config --cflags --libs sdl2 wayland-client wayland-server) \
     -o "$scratch/WaylandTextInput"
 "$scratch/WaylandTextInput"
 clang -std=c11 -Wall -Wextra -Werror -I "$root/Sources/CRuneDesktopServices" \
     "$here/WaylandWheel.c" $(pkg-config --cflags wayland-client) -o "$scratch/WaylandWheel"
 "$scratch/WaylandWheel"
 clang -std=c11 -Wall -Wextra -Werror -I "$root/Sources/CRuneDesktopServices/include" \
-    "$here/WaylandExport.c" "$root/Sources/CRuneDesktopServices/wayland_export.c" \
+    "$here/WaylandExport.c" -I "$root/Sources/CRuneLinux/include" "$root/Sources/CRuneLinux/WaylandDisplay.c" "$root/Sources/CRuneDesktopServices/wayland_export.c" \
     $(pkg-config --cflags --libs wayland-client sdl2) -pthread -o "$scratch/WaylandExport"
 "$scratch/WaylandExport"
 
@@ -45,7 +45,7 @@ if command -v python3 >/dev/null; then
 fi
 
 clang -std=c11 -Wall -Wextra -Werror -I "$root/Sources/CRuneLinux/include" \
-    "$here/NativeView.c" "$root/Sources/CRuneLinux/LinuxNativeView.c" \
+    "$here/NativeView.c" -pthread "$root/Sources/CRuneLinux/WaylandDisplay.c" "$root/Sources/CRuneLinux/LinuxNativeView.c" \
     $(pkg-config --cflags --libs x11 xext xcb wayland-client) -pthread -o "$scratch/NativeView"
 
 # The probes exercise the same host objects. Compile that code once so
@@ -58,7 +58,7 @@ host_libs=($(pkg-config --libs "${deps[@]}") -ldl -lm)
 (
     cd "$scratch"
     clang "${host_flags[@]}" -c \
-        "$root/Sources/CRuneLinux/"{RuneLinux,LinuxWaylandTextInput,LinuxCPUFrames,X11CPUUpload,EmbedEGL,X11Pointer,X11ResizeSync,LinuxWindowChrome,LinuxWindowGeometry,LinuxNotificationWindow}.c \
+        "$root/Sources/CRuneLinux/"{RuneLinux,WaylandDisplay,LinuxWaylandTextInput,LinuxCPUFrames,X11CPUUpload,EmbedEGL,X11Pointer,X11ResizeSync,LinuxWindowChrome,LinuxWindowGeometry,LinuxNotificationWindow}.c \
         "$root/Sources/CRuneNotify/LinuxWindowFocus.c"
 )
 for fixture in Probe Reparent Float Alpha ResizeSync Chrome Pointer AppIcon AppIdentity WaylandReveal WaylandGeometry WaylandDisplayWake; do

@@ -1,7 +1,8 @@
 // crates/rune/src/runtime/{cx/window,system_settings}.rs
 
 extension Cx {
-    /// Whether this window currently has an operating-system menubar.
+    /// Whether this window currently has an operating-system menubar. On Linux
+    /// this requires a live D-Bus export, a window address and a global menu host.
     public func hasNativeMenubar() -> Bool { envState.hasNativeMenubar }
 
     /// Settled rendering capability of this window. Pending and unclassified

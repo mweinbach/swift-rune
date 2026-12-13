@@ -53,6 +53,13 @@ typedef struct {
     double matrix[9], inverse[9];
 } FrameStyle;
 
+typedef struct {
+    Target target;
+    float primitive[36], rect[4];
+    FrameStyle style;
+    int ready;
+} PoseTarget;
+
 typedef struct { float x0, y0, x1, y1; } Edges;
 typedef struct {
     size_t begin, subtree_end, strip;
@@ -110,6 +117,8 @@ struct RuneGLLayers {
     GLint max_texture_size;
     GLenum format;
     Level *levels;
+    PoseTarget *pose, *pose_closing;
+    size_t pose_count, pose_ready;
     size_t capacity;
     LayerPlan *plans;
     ScrollStrip *strips;
@@ -353,7 +362,30 @@ static void release_root_targets(RuneGLLayers *layers) {
     release_target(layers, &layers->scroll_back);
 }
 
+void rune_layers_pose_release(RuneGLLayers *layers) {
+    if (!layers) return;
+    for (size_t i = 0; i < layers->pose_count; ++i) release_target(layers, &layers->pose[i].target);
+    free(layers->pose);
+    layers->pose = layers->pose_closing = NULL;
+    layers->pose_count = layers->pose_ready = 0;
+}
+
+int rune_layers_pose_allocate(RuneGLLayers *layers, size_t count) {
+    rune_layers_pose_release(layers);
+    if (!count) return 1;
+    if (count > SIZE_MAX / sizeof(PoseTarget)) return 0;
+    layers->pose = calloc(count, sizeof(PoseTarget));
+    if (!layers->pose) return 0;
+    layers->pose_count = count;
+    return 1;
+}
+
+int rune_layers_pose_ready(const RuneGLLayers *layers, size_t count) {
+    return layers && layers->pose_count == count && layers->pose_ready == count;
+}
+
 static void release_targets(RuneGLLayers *layers) {
+    rune_layers_pose_release(layers);
     rune_layers_atlas_resize(layers, 0);
     shadow_prune(layers, 1);
     resize_strips(layers, 0);
@@ -629,6 +661,8 @@ RuneGLAllocation rune_layers_pinned_backdrops(const RuneGLLayers *layers) {
 
 void rune_layers_resources(const RuneGLLayers *layers, RuneGLResources *out) {
     RuneGLLayerCacheStats cache = rune_cache_stats(layers->cache);
+    for (size_t i = 0; i < layers->pose_count; ++i)
+        rune_gl_add_resource(&out->live, target_bytes(layers->pose[i].target));
     for (size_t i = 0; i < layers->atlas_count; ++i)
         rune_gl_add_resource(i < 2 ? &out->blur : &out->live, target_bytes(layers->atlas[i]));
     out->retained.bytes = cache.bytes;
@@ -735,6 +769,7 @@ size_t rune_layers_program_count(const RuneGLLayers *layers) {
 size_t rune_layers_cpu_bytes(const RuneGLLayers *layers) {
     if (!layers) return 0;
     return sizeof(*layers) + layers->capacity * sizeof(*layers->levels)
+        + layers->pose_count * sizeof(*layers->pose)
         + layers->strip_capacity * sizeof(*layers->strips)
         + layers->plan_capacity * sizeof(*layers->plans)
         + layers->atlas_count * sizeof(*layers->atlas);
@@ -2103,6 +2138,22 @@ int rune_layers_frame_marker(RuneGLLayers *layers, int kind, const float *primit
         } else if (child->style.enabled) {
             filtered = child->target.texture;
         } else if (!blur_target(layers, child->target.texture, p, p[19], &filtered, error, capacity)) return 0;
+        if (layers->pose_closing) {
+            // Transfer the resolved top-level texture out of the reusable
+            // level. Later siblings must never overwrite a frozen capture.
+            PoseTarget *slot = layers->pose_closing;
+            if (!child->style.enabled || composite_source != &child->target || shadow_accum ||
+                !filtered || filtered != child->target.texture)
+                return fail(error, capacity, "Nonresident Rune pose layer");
+            slot->target = child->target;
+            child->target = (Target){0};
+            slot->style = child->style;
+            memcpy(slot->primitive, p, sizeof(slot->primitive));
+            memcpy(slot->rect, planned_rect, sizeof(slot->rect));
+            rune_cache_record_pass(layers->cache);
+            layers->gl->BindFramebuffer(GL_FRAMEBUFFER, parent->fbo);
+            return 1;
+        }
         layers->gl->Uniform4f(layers->bound->source_rect, composite_source->x, composite_source->y,
                               composite_source->width, composite_source->height);
         if (child->style.enabled) {
@@ -2173,6 +2224,34 @@ int rune_layers_frame_marker(RuneGLLayers *layers, int kind, const float *primit
         return 1;
     }
     return fail(error, capacity, "Unknown Rune GL layer marker");
+}
+
+int rune_layers_pose_close(RuneGLLayers *layers, size_t index, char *error, size_t capacity) {
+    if (layers->depth != 1 || index >= layers->pose_count || layers->pose[index].ready)
+        return fail(error, capacity, "Invalid Rune pose layer");
+    layers->pose_closing = &layers->pose[index];
+    int ok = rune_layers_frame_marker(layers, 9, NULL, NULL, error, capacity);
+    layers->pose_closing = NULL;
+    if (ok) {
+        layers->pose[index].ready = 1;
+        ++layers->pose_ready;
+    }
+    return ok;
+}
+
+int rune_layers_pose_composite(RuneGLLayers *layers, size_t index) {
+    if (layers->depth || index >= layers->pose_count) return 0;
+    const PoseTarget *slot = &layers->pose[index];
+    if (!slot->ready) return 0;
+    const Target *target = &slot->target;
+    if (!target->texture) return slot->rect[2] <= 0 || slot->rect[3] <= 0;
+    if (target->format != layers->format) return 0;
+    bind_effect(layers, slot->primitive, &slot->style, 1);
+    layers->gl->Uniform4f(layers->bound->source_rect, target->x, target->y, target->width, target->height);
+    clip_composite(layers, slot->primitive, &slot->style, slot->rect);
+    pass(layers, COMPOSITE, layers->levels[0].target.fbo, target->texture, 0);
+    layers->gl->Disable(GL_SCISSOR_TEST);
+    return 1;
 }
 
 int rune_layers_marker(RuneGLLayers *layers, int kind, const float *primitive, char *error, size_t capacity) {

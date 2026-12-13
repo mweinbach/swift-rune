@@ -868,7 +868,6 @@ public final class MemoCache: @unchecked Sendable {
         scope?.readFrames.append(MemoReadSet())
         scope?.nestedFrames.append([])
         var built = attachMemoKey(build())
-        let ownsRootHandlers = built._cold?.memoInspection == nil
         if numericId == nil {
             built.ensureCold().memoInspection = ElementMemo(
                 path: ElementMemo.path(in: scope, rawId: rawId),
@@ -881,7 +880,8 @@ public final class MemoCache: @unchecked Sendable {
         let capturedNested = scope?.nestedFrames.popLast() ?? []
         _ = scope?.prefixStack.popLast()
 
-        let footprint = MemoFootprint.root(built, ownsChildren: ownsChildren, ownsRootHandlers: ownsRootHandlers)
+        let footprint = MemoFootprint.root(built, ownsChildren: ownsChildren)
+        if built._cold != nil { built.ensureCold().memoShared = .all }
         lock.lock()
         let pass = scope?.pass ?? passCounter
         buildCount &+= 1
@@ -994,7 +994,6 @@ public final class MemoCache: @unchecked Sendable {
         var built = build()
         if built.keyId == nil { built = built.key(materializeKey() ?? rawId) }
 
-        let ownsRootHandlers = built._cold?.memoInspection == nil
         let ownsChildren = built.sealMemo()
         let trackedDeps = TrackedRecorder.pop()
         built.ensureCold().memoInspection = ElementMemo(
@@ -1016,7 +1015,8 @@ public final class MemoCache: @unchecked Sendable {
             }
         }
 
-        let footprint = MemoFootprint.root(built, ownsChildren: ownsChildren, ownsRootHandlers: ownsRootHandlers)
+        let footprint = MemoFootprint.root(built, ownsChildren: ownsChildren)
+        if built._cold != nil { built.ensureCold().memoShared = .all }
         lock.lock()
         let pass = scope?.pass ?? passCounter
         buildCount &+= 1
@@ -1407,7 +1407,6 @@ extension MemoCache {
         scope.nestedFrames.append([])
         let context = makeContext()
         var built = attachMemoKey(build(context))
-        let ownsRootHandlers = built._cold?.memoInspection == nil
         let ownsChildren = built.sealMemo()
         TrackedRecorder.resume(savedTracked)
         let capturedReads = scope.readFrames.popLast() ?? MemoReadSet()
@@ -1419,7 +1418,7 @@ extension MemoCache {
         )
         let box = existingBox ?? VirtualRowMemoBox<State, Inputs, Context>(deps: deps, srgbBlend: srgb, envHash: env)
 
-        var footprint = MemoFootprint.root(built, ownsChildren: ownsChildren, ownsRootHandlers: ownsRootHandlers)
+        var footprint = MemoFootprint.root(built, ownsChildren: ownsChildren)
         lock.lock()
         let retiredSlot = useSecondary ? box.secondary : box.primary
         if useSecondary {

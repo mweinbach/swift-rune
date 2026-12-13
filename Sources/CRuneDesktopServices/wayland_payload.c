@@ -1,4 +1,5 @@
 #if defined(__linux__) && !defined(__ANDROID__)
+#include "RuneLinuxWayland.h"
 #include "wayland_payload.h"
 #include <string.h>
 #include <unistd.h>
@@ -14,6 +15,7 @@ struct PayloadWindow {
 
 struct RuneWaylandPayloadChannel {
     struct wl_display *display;
+    uint64_t display_generation;
     struct RuneWaylandDropStatus *target;
     struct RuneWaylandDragContext grab;
     struct wl_data_source *source;
@@ -43,7 +45,7 @@ static void send_event(RuneWaylandPayloadChannel *c, RuneWaylandPayloadEvent eve
 }
 
 static uint32_t offer_id(RuneWaylandPayloadChannel *c) {
-    return c && c->offer ? wl_proxy_get_id((struct wl_proxy *)c->offer) : 0;
+    return c && c->offer && rune_linux_wayland_display_matches(c->display, c->display_generation) ? wl_proxy_get_id((struct wl_proxy *)c->offer) : 0;
 }
 
 void rune_wayland_payload_destroy_offer(RuneWaylandPayloadChannel *c, uint32_t offer) {
@@ -57,8 +59,10 @@ void rune_wayland_payload_destroy_offer(RuneWaylandPayloadChannel *c, uint32_t o
 void rune_wayland_payload_destroy_source(RuneWaylandPayloadChannel *c, uint64_t drag) {
     if (!c || !c->source || c->drag != drag) return;
     if (c->left_pointer) c->target->recover_left_press = 1;
-    if (c->dead) wl_proxy_destroy((struct wl_proxy *)c->source);
-    else wl_data_source_destroy(c->source);
+    if (rune_linux_wayland_display_matches(c->display, c->display_generation)) {
+        if (c->dead) wl_proxy_destroy((struct wl_proxy *)c->source);
+        else wl_data_source_destroy(c->source);
+    }
     c->source = NULL;
     c->drag = 0;
     c->dropped = 0;
@@ -66,7 +70,13 @@ void rune_wayland_payload_destroy_source(RuneWaylandPayloadChannel *c, uint64_t 
 }
 
 void rune_wayland_payload_check_display(RuneWaylandPayloadChannel *c) {
-    if (!c || c->dead || !wl_display_get_error(c->display)) return;
+    if (!c || c->dead) return;
+    if (rune_linux_wayland_display_matches(c->display, c->display_generation)) {
+        if (!wl_display_get_error(c->display)) return;
+    } else {
+        c->offer = NULL;
+        c->accepting = 0;
+    }
     c->dead = 1;
     send_event(c, (RuneWaylandPayloadEvent){.kind = RunePayloadDisplayLost});
     rune_wayland_payload_destroy_offer(c, offer_id(c));
@@ -107,6 +117,7 @@ int rune_wayland_payload_window(uint32_t window, RuneWaylandPayloadWindow *out) 
     if (!c) {
         c = grab.target->payload = g_new0(RuneWaylandPayloadChannel, 1);
         c->display = grab.display;
+        c->display_generation = rune_linux_wayland_bind_display(grab.display);
         c->target = grab.target;
         c->seat = wl_proxy_get_id((struct wl_proxy *)grab.seat);
     }
@@ -176,6 +187,7 @@ static const struct wl_data_source_listener source_events = {
 int rune_wayland_payload_start(RuneWaylandPayloadChannel *c, uint32_t window, uint32_t serial,
                                 uint64_t drag, const char *mime, uint32_t actions) {
     if (!c || c->dead || c->removed || c->source || !drag || !mime || !*mime ||
+        !rune_linux_wayland_display_matches(c->display, c->display_generation) ||
         c->pending_window != window || !serial || serial != c->grab.serial ||
         c->target->active || c->target->consumed_serial == serial) return 0;
     c->source = wl_data_device_manager_create_data_source(c->grab.manager);
@@ -249,6 +261,6 @@ void rune_wayland_payload_finish(RuneWaylandPayloadChannel *c, uint32_t offer) {
     }
 }
 void rune_wayland_payload_flush(RuneWaylandPayloadChannel *c) {
-    if (c && !c->dead) wl_display_flush(c->display);
+    if (c && !c->dead && rune_linux_wayland_display_matches(c->display, c->display_generation)) wl_display_flush(c->display);
 }
 #endif

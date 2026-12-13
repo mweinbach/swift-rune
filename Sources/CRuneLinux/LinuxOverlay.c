@@ -171,6 +171,38 @@ static void idle_destroy_inhibitor(RuneLinuxOverlay *s) {
     s->idle_inhibitor = NULL;
 }
 
+// GDK can keep a connection across many layer lifetimes. Invalidate the
+// generation when its owner closes, not when an individual panel hides.
+struct OverlayConnection {
+    struct wl_display *display;
+    uint64_t generation;
+};
+
+static void overlay_connection_closed(GdkDisplay *display, gboolean failed, gpointer data) {
+    (void)display;
+    (void)failed;
+    struct OverlayConnection *connection = data;
+    if (rune_linux_wayland_display_matches(connection->display, connection->generation))
+        rune_linux_wayland_mark_display_dead(connection->display);
+}
+
+static struct wl_display *overlay_connection(GdkDisplay *display) {
+    if (!display || gdk_display_is_closed(display)) return NULL;
+    const char *key = "rune-wayland-display-generation";
+    struct OverlayConnection *connection = g_object_get_data(G_OBJECT(display), key);
+    if (!connection) {
+        struct wl_display *native = gdk_wayland_display_get_wl_display(display);
+        uint64_t generation = rune_linux_wayland_bind_display(native);
+        if (!generation) return NULL;
+        connection = g_new(struct OverlayConnection, 1);
+        *connection = (struct OverlayConnection){ native, generation };
+        g_object_set_data_full(G_OBJECT(display), key, connection, g_free);
+        g_signal_connect(display, "closed", G_CALLBACK(overlay_connection_closed), connection);
+    }
+    return rune_linux_wayland_display_matches(connection->display, connection->generation)
+        ? connection->display : NULL;
+}
+
 #include "WaylandOverlayGlobals.inc"
 #include "WaylandOverlayScale.inc"
 
@@ -721,7 +753,7 @@ void *rune_overlay_lock_display(void) {
     if (!gdk_display_get_default()) gdk_set_allowed_backends("wayland,x11");
     if (!gtk_init_check(NULL, NULL)) return NULL;
     GdkDisplay *display = gdk_display_get_default();
-    return GDK_IS_WAYLAND_DISPLAY(display) ? gdk_wayland_display_get_wl_display(display) : NULL;
+    return GDK_IS_WAYLAND_DISPLAY(display) ? overlay_connection(display) : NULL;
 }
 static RuneLinuxOverlay *new_overlay(const char *name, int allow_xwayland, int lock,
                                      void *context, RuneOverlayDispatch dispatch) {
@@ -841,7 +873,7 @@ int rune_overlay_lock_size(RuneLinuxOverlay *s, uint32_t width, uint32_t height)
 RuneOverlayBackend rune_overlay_backend(RuneLinuxOverlay *s) { return s->backend; }
 void *rune_overlay_wayland_display(RuneLinuxOverlay *s) {
     return s && GDK_IS_WAYLAND_DISPLAY(s->display)
-        ? gdk_wayland_display_get_wl_display(s->display) : NULL;
+        ? overlay_connection(s->display) : NULL;
 }
 
 /* afterHidden belongs to the display, even if hiding immediately released

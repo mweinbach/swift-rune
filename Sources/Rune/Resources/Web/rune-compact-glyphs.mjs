@@ -157,19 +157,38 @@ function firstRun(runs, start) {
 
 // The ordinary buffer skipped these slots last frame. Repair exactly those that
 // have become wide again even if their logical packet bytes have not changed.
-export function wideWrites(dirty, previous, runs, count, write) {
+export function wideWrites(dirty, previous, runs, count, write, coalesce = false) {
     let old = 0, change = 0, next = 0, lo = -1, hi = -1;
     const flush = () => {
         if (hi <= lo) return;
         while (next < runs.length && runs[next].end <= lo) next++;
-        while (next < runs.length && runs[next].start < hi) {
+        if (next === runs.length || runs[next].start >= hi) {
+            write(lo, hi);
+            return;
+        }
+        // Reduce WebIDL calls without turning compact runs at the ends into
+        // writes. Each wide instance is 128 bytes. Never bridge more than
+        // 8 KiB per gap or 32 KiB and 25% cumulatively per dirty span.
+        let budget = coalesce ? Math.min(256, Math.floor((hi - lo) / 4)) : 0;
+        let first = -1, end = -1;
+        while (lo < hi) {
             const run = runs[next];
-            if (lo < run.start) write(lo, run.start);
-            if (run.end >= hi) return;
-            lo = run.end;
+            const limit = run ? Math.min(run.start, hi) : hi;
+            if (lo < limit) {
+                const gap = lo - end;
+                if (first < 0) first = lo;
+                else if (gap <= 64 && gap <= budget) budget -= gap;
+                else {
+                    write(first, end);
+                    first = lo;
+                }
+                end = limit;
+            }
+            if (limit >= hi || run.end >= hi) break;
+            lo = Math.max(lo, run.end);
             next++;
         }
-        if (lo < hi) write(lo, hi);
+        if (first >= 0) write(first, end);
     };
     while (change < dirty.length || old < previous.length) {
         const range = change < dirty.length && (old === previous.length || dirty[change].start <= previous[old].start)

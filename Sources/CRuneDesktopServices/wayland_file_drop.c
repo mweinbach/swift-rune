@@ -1,5 +1,6 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 #define _GNU_SOURCE
+#include "RuneLinuxWayland.h"
 #include "wayland_file_drop.h"
 #include "services_internal.h"
 #include "wayland_drag.h"
@@ -14,6 +15,8 @@
 #define MAX_DROP_BYTES (4u * 1024u * 1024u)
 
 struct DropOffer {
+    struct wl_display *display;
+    uint64_t display_generation;
     uint32_t id;
     struct wl_data_offer *proxy;
 };
@@ -30,6 +33,7 @@ struct DropWindow {
     int bound;
     uint64_t token;
     struct wl_display *display;
+    uint64_t display_generation;
     GQueue offers, events;
     struct ReadDrop *read;
 };
@@ -48,7 +52,7 @@ static struct DropOffer *find_offer(struct DropWindow *w, uint32_t id) {
     if (!w) return NULL;
     for (GList *it = w->offers.head; it; it = it->next) {
         struct DropOffer *offer = it->data;
-        if (offer->id == id) return offer;
+        if (offer->id == id && rune_linux_wayland_display_matches(offer->display, offer->display_generation)) return offer;
     }
     return NULL;
 }
@@ -79,7 +83,7 @@ static void dispose_event(gpointer value) {
 }
 static void dispose_offer(gpointer value) {
     struct DropOffer *offer = value;
-    wl_data_offer_destroy(offer->proxy);
+    if (rune_linux_wayland_display_matches(offer->display, offer->display_generation)) wl_data_offer_destroy(offer->proxy);
     g_free(offer);
 }
 static void clear_window(struct DropWindow *w) {
@@ -121,7 +125,7 @@ int rune_wayland_drop_bind(uint32_t id, int enabled) {
         if (!event_type) event_type = SDL_RegisterEvents(1);
     } else {
         clear_window(w);
-        if (w->display) wl_display_flush(w->display);
+        if (rune_linux_wayland_display_matches(w->display, w->display_generation)) wl_display_flush(w->display);
         w->display = NULL;
     }
     w->bound = enabled;
@@ -136,10 +140,10 @@ void rune_wayland_drop_unregister(uint32_t id) {
     clear_window(w);
     g_free(w);
 }
-void rune_wayland_drop_disconnect(struct wl_display *display) {
+void rune_wayland_drop_disconnect(struct wl_display *display, uint64_t generation) {
     for (GList *it = windows; it; it = it->next) {
         struct DropWindow *w = it->data;
-        if (w->display != display) continue;
+        if (w->display != display || w->display_generation != generation) continue;
         clear_window(w);
         w->display = NULL;
         push(w, 0, RuneDropDisconnected);
@@ -154,8 +158,14 @@ uint32_t rune_wayland_drop_enter(struct wl_surface *surface, struct wl_data_offe
         clear_window(w);
         push(w, 0, RuneDropReset);
     }
+    uint64_t generation = rune_linux_wayland_bind_display(display);
+    if (!generation) return 0;
+    if (w->display && w->display_generation != generation) clear_window(w);
     w->display = display;
+    w->display_generation = generation;
     struct DropOffer *entry = g_new(struct DropOffer, 1);
+    entry->display = display;
+    entry->display_generation = generation;
     entry->id = wl_proxy_get_id((struct wl_proxy *)offer);
     entry->proxy = offer;
     g_queue_push_tail(&w->offers, entry);
@@ -283,7 +293,7 @@ void rune_wayland_drop_destroy(uint32_t id, uint32_t offer) {
 }
 void rune_wayland_drop_flush(uint32_t id) {
     struct DropWindow *w = by_id(id);
-    if (w && w->display) wl_display_flush(w->display);
+    if (w && rune_linux_wayland_display_matches(w->display, w->display_generation)) wl_display_flush(w->display);
 }
 int rune_wayland_drop_pending(uint32_t id) {
     struct DropWindow *w = by_id(id);

@@ -25,7 +25,9 @@ static uint64_t read_clock_ns(clockid_t clock) {
 }
 
 /* dyld runs this before main after each exec, even if a launcher kept
-   the same PID. No allocation or Swift initialization here. */
+   the same PID. No allocation or Swift initialization here. Read only
+   the clocks below. Never take the address of a __mod_init_func slot,
+   which ld-prime can lower to __TEXT,__init_offsets on macOS 13+. */
 __attribute__((constructor)) static void record_macos_image_start(void) {
     atomic_store_explicit(&image_realtime, read_clock_ns(CLOCK_REALTIME), memory_order_release);
     atomic_store_explicit(&image_monotonic, read_clock_ns(CLOCK_MONOTONIC), memory_order_release);

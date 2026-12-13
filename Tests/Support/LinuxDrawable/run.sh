@@ -17,7 +17,7 @@ xvfb-run -a -s '-screen 0 800x600x24 -extension MIT-SHM' "$scratch/upload" socke
 # shellcheck disable=SC2046
 clang -std=c11 -Wall -Wextra -Werror \
     -I "$root/Sources/CRuneLinux/include" -I "$root/Sources/CRuneNotify/include" \
-    "$here/Probe.c" "$root/Sources/CRuneLinux/"{RuneLinux,LinuxWaylandTextInput,LinuxCPUFrames,X11CPUUpload,EmbedEGL,X11Pointer,X11ResizeSync}.c \
+    "$here/Probe.c" "$root/Sources/CRuneLinux/"{RuneLinux,WaylandDisplay,LinuxWaylandTextInput,LinuxCPUFrames,X11CPUUpload,EmbedEGL,X11Pointer,X11ResizeSync}.c \
     "$root/Sources/CRuneLinux/LinuxWindowGeometry.c" "$root/Sources/CRuneLinux/LinuxNotificationWindow.c" \
     "$root/Sources/CRuneNotify/LinuxWindowFocus.c" \
     $(pkg-config --cflags --libs sdl2 wayland-client wayland-egl x11 xext xi x11-xcb xcb xcb-shm gl egl) -ldl -lm -pthread -o "$scratch/probe"

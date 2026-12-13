@@ -176,7 +176,10 @@ final class WebPresentationRenderer: PoseRenderer {
     }
 
     func preparePoseResources(_ input: PoseArmInput) -> UInt64? {
-        guard enabled, viewport == input.viewport, MemoryLayout<RenderInstance>.stride == 128 else { return nil }
+        // The browser pose packet currently replays direct instance runs only.
+        // Preserve the ordinary compositing path for stationary layer scopes.
+        guard enabled, viewport == input.viewport, MemoryLayout<RenderInstance>.stride == 128,
+              !InstanceBytes.hasLayerOrEffect(input.frame.instances[...]) else { return nil }
         serial &+= 1
         return swapGeneration
     }

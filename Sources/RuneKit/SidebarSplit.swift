@@ -251,15 +251,21 @@ public struct Toolbar<State> {
         // Let the leading title shrink down to a legible minimum before
         // compressing the actions. Keep the rightmost actions reachable.
         let minimum = leadingItems.isEmpty ? 0 : k.textSize(96)
-        let leading: El<State> = row().key("\(keyId)-leading").gap(4).itemsCenter()
-            .shrink(16_384).minW(minimum).children(leadingItems)
-        var trailing: El<State> = row().key("\(keyId)-trailing").gap(4).itemsCenter()
-        if !trailingItems.isEmpty {
+        // Keep the unkeyed wings at the same positions in both layouts so
+        // mounting and removing a center preserves focus on the side controls.
+        let leading: El<State> = row().itemsCenter().shrink(16_384).minW(minimum)
+            .child(row().key("\(keyId)-leading").gap(4).itemsCenter().shrink().minW(0)
+                .children(leadingItems))
+        let actions: El<State> = row().key("\(keyId)-trailing").gap(4).itemsCenter()
+        let trailing: El<State>
+        if trailingItems.isEmpty {
+            trailing = row().itemsCenter().child(actions)
+        } else {
             let fade = max(k.textSize(16), 2 * gap)
             let ring: Float = 4
-            trailing = trailing.justifyEnd().alignSelf(.stretch).shrink().minW(0)
-                .pl(fade).ml(-2 * gap).pr(ring).mr(-ring).clipFadeLinear(left: fade)
-                .children(trailingItems)
+            trailing = row().alignSelf(.stretch).shrink().minW(0).ml(-2 * gap).mr(-ring)
+                .child(actions.justifyEnd().alignSelf(.stretch).shrink().minW(0)
+                    .pl(fade).pr(ring).clipFadeLinear(left: fade).children(trailingItems))
         }
         return bar.child(leading)
             .child(row().key("\(keyId)-spacer").grow(1).a11yHidden())

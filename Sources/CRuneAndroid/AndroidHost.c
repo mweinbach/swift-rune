@@ -377,26 +377,31 @@ static void draw(Host *h) {
     }
     int dpi = AConfiguration_getDensity(h->configuration);
     float density = dpi > 0 && dpi < ACONFIGURATION_DENSITY_ANY ? dpi / 160.0f : 1.0f;
+    RuneAndroidFrameAdmission admission;
+    rune_android_begin_frame(&admission, h->window, h->first_frame.presented);
     double delay = h->callbacks.frame(h->state, w, height, density,
                                       AConfiguration_getUiModeNight(h->configuration) ==
                                           ACONFIGURATION_UI_MODE_NIGHT_YES);
+    rune_android_end_frame(&admission);
     if (!isfinite(delay))
         return; // The renderer failed and requested activity shutdown.
-    if (!eglSwapBuffers(h->display, h->surface)) {
-        EGLint error = eglGetError();
-        __android_log_print(ANDROID_LOG_ERROR, "SwiftRune", "EGL swap failed (0x%x)", error);
-        release_surface(h);
-        h->first_frame.presented = 0;
-        missed_first_frame(h);
-        return;
+    if (!admission.unchanged) {
+        if (!eglSwapBuffers(h->display, h->surface)) {
+            EGLint error = eglGetError();
+            __android_log_print(ANDROID_LOG_ERROR, "SwiftRune", "EGL swap failed (0x%x)", error);
+            release_surface(h);
+            h->first_frame.presented = 0;
+            missed_first_frame(h);
+            return;
+        }
+        rune_android_first_success(&h->first_frame);
+        if (!h->presented) {
+            h->presented = 1;
+            h->callbacks.presented(h->state);
+            __android_log_print(ANDROID_LOG_INFO, "SwiftRune", "Presented first Rune frame (%d x %d)", w, height);
+        }
+        if (h->swapped) h->swapped(h->state);
     }
-    rune_android_first_success(&h->first_frame);
-    if (!h->presented) {
-        h->presented = 1;
-        h->callbacks.presented(h->state);
-        __android_log_print(ANDROID_LOG_INFO, "SwiftRune", "Presented first Rune frame (%d x %d)", w, height);
-    }
-    if (h->swapped) h->swapped(h->state);
     set_frame_timer(h, delay);
     if (delay == 0)
         post_vsync(h);
@@ -680,7 +685,10 @@ static void resized(ANativeActivity *a, ANativeWindow *window) {
 }
 static void redraw(ANativeActivity *a, ANativeWindow *window) {
     (void)window;
-    draw(a->instance);
+    Host *h = a->instance;
+    // A native redraw request may follow buffer loss with unchanged geometry.
+    h->first_frame.presented = 0;
+    draw(h);
 }
 static void update_focus(Host *h, int active) {
     if (h->focused == !!active) return;

@@ -88,6 +88,9 @@ int rune_linux_display_error(RuneLinuxWindow *host, char *message, size_t capaci
     if (!display) return 0;
     int code = wl_display_get_error(display);
     if (!code) return 0;
+    // SDL owns the connection until the video group closes, so we can
+    // still describe its protocol error after disarming foreign holders.
+    rune_linux_wayland_mark_display_dead(display);
     if (code == EPROTO) {
         const struct wl_interface *type = NULL;
         uint32_t id = 0;

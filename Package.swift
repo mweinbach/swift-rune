@@ -370,6 +370,7 @@ let package = Package(
             .linkedLibrary("gobject-2.0", .when(platforms: [.linux])),
         ]),
         .target(name: "CRuneDesktopServices", dependencies: [
+            .target(name: "CRuneLinux", condition: .when(platforms: [.linux])),
             .target(name: "CRuneLinuxA11y", condition: .when(platforms: [.linux])),
             .target(name: "CGtk3", condition: .when(platforms: [.linux])),
             .target(name: "CSDL2", condition: .when(platforms: [.linux])),

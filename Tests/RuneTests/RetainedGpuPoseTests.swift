@@ -30,6 +30,75 @@ struct RetainedGpuPoseTests {
                             plan: plan, baseStreamRev: 99)
     }
 
+    private func sceneWithStationaryLayers(blur: Float = 0) -> PoseArmInput {
+        let prefix: [RenderInstance] = [
+            box([0,0,80,40], blue),
+            .beginLayer(bounds: [0,0,30,40], clip: NO_CLIP, spec: .init(opacity: 0.5)),
+            box([0,0,30,40], red),
+            .beginLayer(bounds: [14,3,16,30], clip: NO_CLIP, spec: .init(opacity: 0.8)),
+            box([14,3,16,30], green), .endLayer(), .endLayer()
+        ]
+        let retained = [box([30,5,20,20], green)]
+        let suffix: [RenderInstance] = [
+            .beginLayer(bounds: [55,0,25,40], clip: NO_CLIP, spec: .init(opacity: 0.75, blur: blur)),
+            box([55,0,25,40], white), .endLayer(), box([77,0,2,40], yellow)
+        ]
+        let plan = PosePlan(encodedFrameId: 82, layerId: 19, contentKey: 6,
+                            prefixEnd: 7, retainedStart: 7, retainedEnd: 8, totalInstances: 12,
+                            projection: .zero, scissorPx: [0,0,80,40],
+                            chrome: [PoseChromeQuad(slot: 11, instance: suffix[3])])
+        return PoseArmInput(frame: RenderFrame(width: 80, height: 40, srgbBlend: true),
+                            prefix: prefix, retained: retained, suffix: suffix,
+                            plan: plan, baseStreamRev: 120)
+    }
+
+    @Test func onlyCompleteStationaryScopesCanArm() throws {
+        let input = sceneWithStationaryLayers()
+        #expect(input.valid)
+        #expect(input.stationaryScopes == [1...6, 8...10])
+        let captures = try #require(PoseLayerCapture.plan(input))
+        #expect(captures.count == 2)
+        let crop = captures[1].crop(input.frame)
+        #expect(crop.instances.count == 3)
+        #expect(crop.clearColor == .zero)
+        #expect(crop.width >= 25 && crop.height == 40)
+        var invalid = input
+        invalid.plan.retainedEnd = 10
+        #expect(!invalid.valid)
+        invalid = input
+        invalid.plan.prefixEnd = 6
+        invalid.plan.retainedStart = 6
+        #expect(!invalid.valid)
+        invalid = input
+        invalid.frame.instances[1].params.w = layerScrollFadeBlurParam
+        #expect(!invalid.valid)
+        invalid = input
+        invalid.plan.chrome[0].slot = 4
+        #expect(!invalid.valid)
+        let pose = PoseGpuState()
+        pose.install(input, format: 5)
+        #expect(!pose.canExecute(invalid.plan))
+        var direct = input.plan
+        direct.chrome[0].slot = 0
+        #expect(pose.canExecute(direct))
+    }
+
+    @Test func unsupportedBrowserPoseMarkerUsesCurrentOrdinaryFrame() {
+        var input = sceneWithStationaryLayers()
+        input.frame.instances[1].params.w = layerScrollFadeBlurParam
+        let driver = WebPresentationRenderer()
+        driver.enabled = true
+        driver.setViewport(viewport)
+        var fallback = input.frame
+        fallback.instances = [box([0,0,80,40], yellow)]
+        var count = 0
+        driver.stagePoseArm(input) { count += 1; return fallback }
+        let submitted = driver.prepare(input.frame)
+        #expect(driver.packet == nil && !driver.isPoseArmed())
+        #expect(count == 1)
+        #expect(submitted.instances == fallback.instances)
+    }
+
     @Test func refusesInvalidBoundariesMarkersAndChrome() {
         let input = scene()
         #expect(input.valid)
@@ -181,6 +250,33 @@ struct RetainedGpuPoseTests {
         #expect(driver.gpuPose.stagedFallback == nil)
         let original = try gpu.renderOffscreen(input.frame)
         #expect(calls == 1 && sample(original, 3, 3) == [0, 0, 255, 255])
+    }
+
+    @Test func isolatedPrefixAndSuffixStayFixedAcrossPoseSubmissions() throws {
+        let gpu = try OffscreenGPURenderer()
+        let driver = renderer(gpu)
+        for sigma: Float in [0, 3] {
+            let input = sceneWithStationaryLayers(blur: sigma)
+            let ordinary = try gpu.renderOffscreen(input.frame)
+            driver.stagePoseArm(input)
+            let armed = try gpu.renderOffscreen(input.frame)
+            try #require(driver.isPoseArmed())
+            #expect(driver.lastPoseSubmit() == .projectionOnly)
+            for (x, y) in [(3, 4), (20, 12), (32, 10), (60, 20), (77, 10)] {
+                let expected = sample(ordinary, x, y), actual = sample(armed, x, y)
+                #expect(zip(expected, actual).allSatisfy { abs(Int($0) - Int($1)) <= 1 })
+            }
+            var moved = input.plan
+            moved.projection = [-7,0,0,0]
+            driver.stagePoseOp(.poseOnly(moved))
+            let shifted = try gpu.renderOffscreen(input.frame)
+            #expect(driver.lastPoseSubmit() == .projectionOnly)
+            #expect(sample(shifted, 32, 10) == [0,0,255,255])
+            #expect(sample(shifted, 60, 10) == sample(armed, 60, 10))
+            #expect(sample(shifted, 20, 12) == sample(armed, 20, 12))
+            #expect(sample(shifted, 77, 10) == sample(armed, 77, 10))
+            driver.disarmPose()
+        }
     }
 
     @Test func translatedReadbackAndBoundedChromePreserveStaticPixels() throws {

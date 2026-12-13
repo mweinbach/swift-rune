@@ -32,14 +32,15 @@ extension Runtime {
     }
 
     private static func retainedSubtreeBlocker(
-        _ el: borrowing El<State>, isHost: Bool = false, hasInteriorScroll: Bool = false
+        _ el: borrowing El<State>, isHost: Bool = false, hasInteriorScroll: Bool = false,
+        beforeBinding: Bool = false
     ) -> RetainedFallbackReason? {
         if !isHost && el._cold?.retainedRegion != nil { return .nestedRetained }
         if el.hasEditLens || el.isImeCursor { return .focusOrIme }
         let scroll = !el.layout.scrollAxes.isEmpty
         if el.isSecure || el.anchor != nil || el._cold?.spanYOfKey != nil ||
            el._cold?.portalData != nil || el.layout.aspectFit != nil || el.flightId != nil ||
-           el.isModal || el._cold?.handlersBox?.value.onPathBind != nil { return .unsupportedSubtree }
+           el.isModal || (!beforeBinding && el._cold?.handlersBox?.value.onPathBind != nil) { return .unsupportedSubtree }
         // A generated list may only window against a viewport that this
         // splice owns. App-windowed items supply their own visible keys.
         if !hasInteriorScroll && (el.virtualEstimate != nil || el.virtualRowsSource != nil) {
@@ -50,7 +51,8 @@ extension Runtime {
             return .unsupportedSubtree
         }
         for i in el.children.indices {
-            if let blocked = retainedSubtreeBlocker(el.children[i], hasInteriorScroll: hasInteriorScroll || scroll) {
+            if let blocked = retainedSubtreeBlocker(el.children[i], hasInteriorScroll: hasInteriorScroll || scroll,
+                                                    beforeBinding: beforeBinding) {
                 return blocked
             }
         }
@@ -217,10 +219,18 @@ extension Runtime {
                         }
                         if !cx.layoutCollector.reads.isEmpty || cx.envState.reads.caretRead ||
                             cx.envState.reads.selectionRectsRead { return .layoutBoundsChanged }
-                        if let reason = Self.retainedSubtreeBlocker(child) { return reason }
+                        if let reason = Self.retainedSubtreeBlocker(child, beforeBinding: true) { return reason }
                         let repaired = KeyDiagnostics.repair(child).tree
                         var childTree = repaired
-                        let hasVirtual = treeContainsVirtual(repaired)
+                        if Self.authoredTraits(childTree).bindings {
+                            // Bind once against the same repaired path as a full
+                            // expansion. Keep the unbound source for remounts.
+                            let path = plan.path + (childTree.storageKeyId.map { "/@" + $0 } ?? "/0")
+                            guard bindAuthoredPaths(&childTree, path: path, rejectInsertedWindows: true)
+                            else { return .unsupportedSubtree }
+                            if let reason = Self.retainedSubtreeBlocker(childTree) { return reason }
+                        }
+                        let hasVirtual = treeContainsVirtual(childTree)
                         if hasVirtual || hasRetainedWindows(plan.path, in: expansion) {
                             if undo == nil { undo = retainedWindowUndo() }
                             changedWindows = true

@@ -71,6 +71,7 @@ fi
 # shellcheck disable=SC2046
 clang -std=c11 -Wall -Wextra -Werror "$here/Probe.c" -I "$root/Sources/CRuneDesktopServices/include" \
     $(pkg-config --cflags sdl2) "$scratch/bridge.a" \
+    -I "$root/Sources/CRuneLinux/include" "$root/Sources/CRuneLinux/WaylandDisplay.c" \
     $(pkg-config --libs sdl2 gtk+-3.0 atk-bridge-2.0 atspi-2 wayland-client xkbcommon xcb x11) \
     -pthread -lm -o "$scratch/session/probe"
 if (( primary )); then

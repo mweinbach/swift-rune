@@ -78,6 +78,56 @@ struct ControlCustomizationTests {
         #expect(rt.elements().first { $0.key == "icon" }?.textColor == expected)
     }
 
+    @Test func customColorsPreserveDisabledAndLoadingInteractionRules() throws {
+        let kit = self.kit
+        let custom = ButtonSkin.forVariant(kit, .neutral).fill(.white).icon(.black)
+            .ink(.black).shadows([]).ring(nil).disabledOpacity(0.35)
+        let rt = Runtime(state: 0, viewport: Vec2(420, 260)) { _, _ in
+            col().p(8).gap(8)
+                .child(Button<Int>(key: "accept", "Accept").icon(kit.glyph.check)
+                    .shortcut("F5").showShortcut().skin(custom).onPress { $0 += 1 }.build(kit))
+                .child(Button<Int>(key: "blocked", "Blocked").disabled()
+                    .skin(custom).onPress { $0 += 10 }.build(kit))
+                .child(Button<Int>(key: "saving", "Saving").variant(.loading)
+                    .skin(custom).onPress { $0 += 100 }.build(kit))
+                .child(Button<Int>(key: "offline", "Saving").variant(.loading).disabled()
+                    .skin(custom).onPress { $0 += 1000 }.build(kit))
+        }
+        _ = rt.frame(at: 0)
+        let elements = rt.elements()
+        #expect(elements.first { $0.key == "icon" }?.textColor == .black)
+        #expect(elements.first { $0.key == "shortcut" }?.textColor == Color.black.alpha(0.6))
+        for key in ["blocked", "saving", "offline", "accept"] {
+            let button = try #require(elements.first { $0.key == key })
+            #expect(button.fill == .white)
+            #expect(button.focusable == (key == "accept"))
+            #expect(button.disabled == (key != "accept"))
+            let opacity: Float = (key == "blocked" || key == "offline") ? 0.35 : 1
+            #expect(abs(button.layerOpacity - opacity) < 1e-5)
+            let r = button.rect
+            let center = Vec2(r[0] + r[2] / 2, r[1] + r[3] / 2)
+            let now = rt.clock()
+            rt.pointerDown(at: center, at: now + 0.1)
+            rt.pointerUp(at: center, at: now + 0.11)
+            _ = rt.frame(at: now + 0.12)
+            #expect(rt.state == (key == "accept" ? 1 : 0))
+        }
+    }
+
+    @Test func replacementSkipsOldTransformAndResolvesActiveVariantFirst() {
+        var skipped = 0
+        var activeSkin: ButtonSkin?
+        let saved = Button<Int>(key: "pin", "Pin").variant(.ghostMuted).pressed(true)
+            .skinWith { skipped += 1; return $0 }
+        let fixed = ButtonSkin.forVariant(kit, .neutral)
+        _ = saved.skin(fixed).build(kit)
+        _ = saved.skinWith { activeSkin = $0; return $0 }.build(kit)
+        #expect(skipped == 0)
+        #expect(activeSkin?.fill == kit.c.pressed)
+        #expect(activeSkin?.ink == kit.c.textBase)
+        #expect(activeSkin?.icon == kit.c.iconBase)
+    }
+
     @Test func hiddenCheckboxLabelDoesNotReserveAnEmptyColumn() throws {
         let checkbox = Checkbox<Int>(checked: true).label("Keep a copy").hideLabel()
         let controls = render(row().child(checkbox.build(kit)))

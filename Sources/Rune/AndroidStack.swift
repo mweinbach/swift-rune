@@ -117,6 +117,8 @@ public protocol AndroidPage: AnyObject {
     var mediaKeys: Bool { get }
     var imeWindow: AndroidImeWindow { get }
     var hasFocus: Bool { get }
+    /// A touch in its initial press phase has not crossed gesture slop.
+    var touchGestureActive: Bool { get }
     var runtimeViewport: Vec2? { get }
     var runtimePixelScale: Float? { get }
     var runtimeSystemDark: Bool? { get }
@@ -186,6 +188,7 @@ public protocol AndroidPage: AnyObject {
 }
 
 public extension AndroidPage {
+    var touchGestureActive: Bool { false }
     func runOnQuit(env: AndroidStackEnv, wake: Waker) {}
     func hasBackGestureHandler() -> Bool { false }
     func dispatchBackGesture(_ event: BackGestureEvent, env: AndroidStackEnv, wake: Waker) -> Bool { false }
@@ -373,6 +376,7 @@ public final class AndroidTypedPage<State>: AndroidPage, AndroidActivityPage {
         runtime?.focusedPath != nil
     }
 
+    public var touchGestureActive: Bool { runtime?.touchGestureActive == true }
     public var runtimeViewport: Vec2? { runtime?.viewport }
     public var runtimePixelScale: Float? { runtime?.pixelScale }
     public var runtimeSystemDark: Bool? { runtime?.systemDark }
@@ -986,6 +990,8 @@ public final class AndroidPageStack {
     public var topHasFocus: Bool {
         topPage?.hasFocus ?? false
     }
+
+    public var topTouchGestureActive: Bool { topPage?.touchGestureActive == true }
 
     public var topPage: (any AndroidPage)? {
         guard let slot = visibleStack.last, slot < slots.count else { return nil }

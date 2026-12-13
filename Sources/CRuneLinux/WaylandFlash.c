@@ -1,4 +1,5 @@
 #if defined(__linux__) && !defined(__ANDROID__)
+#include "RuneLinuxWayland.h"
 #include "RuneLinuxFlash.h"
 #include "../CSDL2/shim.h"
 #include <SDL2/SDL_syswm.h>
@@ -24,6 +25,7 @@ enum { TokenSetSerial = 0, TokenSetAppID = 1, TokenSetSurface = 2, TokenCommit =
 
 struct RuneLinuxFlash {
     struct wl_display *display;
+    uint64_t display_generation;
     struct wl_surface *surface;
     struct wl_event_queue *queue;
     struct wl_registry *registry;
@@ -84,7 +86,7 @@ static const struct {
 } token_listener = { token_done };
 
 static bool drain(RuneLinuxFlash *f) {
-    if (wl_display_get_error(f->display)) return false;
+    if (!rune_linux_wayland_display_matches(f->display, f->display_generation) || wl_display_get_error(f->display)) return false;
     int dispatched;
     do {
         dispatched = wl_display_dispatch_queue_pending(f->display, f->queue);
@@ -93,13 +95,14 @@ static bool drain(RuneLinuxFlash *f) {
 }
 
 static bool flush(RuneLinuxFlash *f) {
-    return !wl_display_get_error(f->display) &&
+    return rune_linux_wayland_display_matches(f->display, f->display_generation) && !wl_display_get_error(f->display) &&
            (wl_display_flush(f->display) >= 0 || errno == EAGAIN);
 }
 
 // A display wrapper assigns the private queue at construction, before
 // another display reader can queue a response on SDL's default queue.
 static bool display_sync(RuneLinuxFlash *f, bool discover) {
+    if (!rune_linux_wayland_display_matches(f->display, f->display_generation)) return false;
     struct wl_display *wrapper = wl_proxy_create_wrapper(f->display);
     if (!wrapper) return false;
     wl_proxy_set_queue((struct wl_proxy *)wrapper, f->queue);
@@ -116,6 +119,8 @@ static RuneLinuxFlash *create_for_surface(struct wl_display *display, struct wl_
     RuneLinuxFlash *f = calloc(1, sizeof *f);
     if (!f) return NULL;
     f->display = display;
+    f->display_generation = rune_linux_wayland_bind_display(display);
+    if (!f->display_generation) { free(f); return NULL; }
     f->surface = surface;
     f->queue = wl_display_create_queue(display);
     if (!f->queue) { free(f); return NULL; }
@@ -213,7 +218,7 @@ int rune_linux_flash_poll(RuneLinuxFlash *f, const char **token) {
 }
 
 void rune_linux_flash_cancel(RuneLinuxFlash *f) {
-    if (!f) return;
+    if (!f || !rune_linux_wayland_display_matches(f->display, f->display_generation)) return;
     drain(f);
     if (f->sync) {
         wl_callback_destroy(f->sync);
@@ -242,6 +247,13 @@ void rune_linux_flash_cancel(RuneLinuxFlash *f) {
 
 void rune_linux_flash_destroy(RuneLinuxFlash *f) {
     if (!f) return;
+    // The display may have disappeared without reporting a protocol error.
+    if (!rune_linux_wayland_display_matches(f->display, f->display_generation)) {
+        free(f->value);
+        free(f->names);
+        free(f);
+        return;
+    }
     rune_linux_flash_cancel(f);
     if (f->activation) {
         wl_proxy_marshal(f->activation, ActivationDestroy);
@@ -251,6 +263,7 @@ void rune_linux_flash_destroy(RuneLinuxFlash *f) {
     drain(f);
     flush(f);
     wl_event_queue_destroy(f->queue);
+    free(f->names);
     free(f);
 }
 #else

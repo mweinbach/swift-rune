@@ -195,7 +195,8 @@ static void activation_tests(RuneLinuxFlash *bound) {
     target = source;
     source = first;
     struct PopupWaylandGroup wl = {
-        .display = display, .queue = bound->queue, .registry = bound->registry,
+        .display = display, .display_generation = rune_linux_wayland_bind_display(display),
+        .queue = bound->queue, .registry = bound->registry,
         .owner = owner, .activation_name = bound->activation_name, .ready = true,
     };
     group = (RuneLinuxPopupGroup){
@@ -419,11 +420,16 @@ int main(void) {
     pump();
     assert(!rune_linux_flash_request(f));
     rune_linux_flash_destroy(f);
+    RuneLinuxFlash *late = rune_linux_activation_create(display, surface);
+    assert(late);
     wl_seat_destroy(seat);
     wl_surface_destroy(surface);
     wl_compositor_destroy(compositor);
     pump();
+    rune_linux_wayland_mark_display_dead(display);
     wl_display_disconnect(display);
+    assert(!rune_linux_flash_discover(late));
+    rune_linux_flash_destroy(late);
     wl_display_destroy_clients(server);
     wl_display_destroy(server);
     puts("Wayland discovery, flash, focus, links, request order, cancellation and removal passed");

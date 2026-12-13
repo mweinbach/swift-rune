@@ -280,7 +280,7 @@ final class AndroidSemanticBridge<State> {
     private var wasObserved = false
     private let selection = AndroidSelectionHost()
     private let documents = AndroidDocumentHost()
-    private let performance = AndroidPerfHint()
+    let admission = AndroidFrameAdmission()
     private let settings: AndroidHostSettings
     private let links = AndroidLinks()
     private var incomingShares: IncomingShareInbox.Listening?
@@ -295,15 +295,12 @@ final class AndroidSemanticBridge<State> {
         channel.restoreState = restore
     }
 
-    func startWork(at now: Double) {
-        performance.start(at: now) { rune_android_semantics_display_hz(peer) }
-    }
+    var displayHz: Float { rune_android_semantics_display_hz(peer) }
 
-    func reportWork(since start: Double) { performance.complete(since: start) }
     private var backGestureActive = false
 
     func suspendWork() {
-        performance.suspend()
+        admission.reset()
         if backGestureActive {
             backGestureActive = false
             _ = runtime.handleBackGesture(.cancelled)
@@ -512,9 +509,17 @@ final class AndroidSemanticBridge<State> {
                 return false
             }
             backGestureActive = !event.isCommit && event != .cancelled
-            if let dispatch = channel.back { return dispatch(event) }
-            let handled = runtime.handleBackGesture(event)
-            let consumed = handled || (event.isCommit && AndroidMachine.dispatchBackEscape(to: runtime, at: selectionNow))
+            let consumed: Bool
+            if let dispatch = channel.back {
+                consumed = dispatch(event)
+            } else {
+                let handled = runtime.handleBackGesture(event)
+                consumed = handled || (event.isCommit && AndroidMachine.dispatchBackEscape(to: runtime, at: selectionNow))
+            }
+            if consumed, case .started = event {
+                admission.performance.gestureStart(at: ProcessInfo.processInfo.systemUptime)
+            }
+            if channel.back != nil { return consumed }
             if consumed { runtime.waker.wake() }
             return consumed
         }

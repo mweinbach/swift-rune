@@ -1,6 +1,18 @@
 import Foundation
 import RunePerf
 
+/// A nested memo owns its root buffers even when a parent returns that
+/// same element directly. Copy-on-write modifiers release the corresponding
+/// flag so the enclosing entry accounts for its new allocation.
+struct MemoSharedBuffers: OptionSet {
+    let rawValue: UInt8
+    static let label = Self(rawValue: 1)
+    static let spans = Self(rawValue: 2)
+    static let handlers = Self(rawValue: 4)
+    static let extras = Self(rawValue: 8)
+    static let all: Self = [.label, .spans, .handlers, .extras]
+}
+
 /// A memo's retained Swift buffers, accumulated while its children are sealed.
 /// A nested memo owns its own descendants. Charge them only to that entry,
 /// but propagate their largest subtree and any privacy or device restrictions.
@@ -51,7 +63,8 @@ internal struct MemoFootprint {
     }
 
     mutating func charge<State>(_ el: borrowing El<State>, includeCold: Bool = true) {
-        own += (el.keyId?.utf8.count ?? 0) + (el.textContent?.heapBytes ?? 0)
+        own += el.keyId?.utf8.count ?? 0
+        if el._cold?.memoShared.contains(.label) != true { own += el.textContent?.heapBytes ?? 0 }
         own += el.textStyleRef.heapBytes
         own += Self.bytes(el.shadows) + Self.bytes(el.shapes)
         for shape in el.shapes { chargeVisual(shape.retainedBytes) }
@@ -77,11 +90,11 @@ internal struct MemoFootprint {
             own += MemoryLayout<LargeContentSpec>.stride + (large.title?.utf8.count ?? 0)
         }
         if let handlers = data.handlersBox {
-            own += MemoryLayout<ElementHandlers<State>>.stride
+            if !data.memoShared.contains(.handlers) { own += MemoryLayout<ElementHandlers<State>>.stride }
             if handlers.value.onPathBind != nil { hasPathBinding = true }
             if handlers.hasEditLens { hasEditor = true }
         }
-        if let spans = data.richSpans {
+        if !data.memoShared.contains(.spans), let spans = data.richSpans {
             own += Self.bytes(spans)
             for span in spans { own += span.text.utf8.count }
         }
@@ -119,11 +132,10 @@ internal struct MemoFootprint {
         }
     }
 
-    static func root<State>(_ element: borrowing El<State>, ownsChildren: Bool = true,
-                            ownsRootHandlers: Bool = true) -> Self {
+    static func root<State>(_ element: borrowing El<State>, ownsChildren: Bool = true) -> Self {
         var result = Self(own: MemoryLayout<El<State>>.stride)
         result.charge(element)
-        if ownsRootHandlers, let data = element._cold {
+        if let data = element._cold {
             var heap = HandlerHeap()
             heap.include(data)
             result.handlerBytes += heap.bytes

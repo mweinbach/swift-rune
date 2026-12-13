@@ -122,6 +122,89 @@ struct ToolbarBandTests {
         #expect(rt.state == 10)
     }
 
+    @Test func sideFocusSurvivesMountingAndRemovingTheCenter() throws {
+        let kit = Kit.neutral(dark: true)
+        let rt = Runtime(state: 0, viewport: Vec2(600, 200)) { mode, _ in
+            var bar = Toolbar<Int>()
+                .leading(Button<Int>(key: "back", "Back").build(kit))
+                .trailing(Button<Int>(key: "share", "Share").build(kit))
+            if mode == 1 {
+                bar = bar.center(text("Document.md").key("document").font(kit.ty.uiMedium).ellipsis())
+            } else if mode == 2 {
+                bar = bar.title("Notes")
+            }
+            return col().wFull().child(bar.build(kit))
+        }
+        _ = rt.frameStep(dt: 0)
+        for key in ["back", "share"] {
+            let path = try info(rt, key).path
+            #expect(rt.accessibilityAction(key, .focus, at: rt.clock()))
+            _ = rt.frameStep(dt: 1 / 60)
+            #expect(try info(rt, key).focused)
+            for mode in [1, 0, 2, 0] {
+                rt.update { state, _ in state = mode }
+                _ = rt.frameStep(dt: 1 / 60)
+                let button = try info(rt, key)
+                #expect(button.path == path)
+                #expect(button.focused)
+            }
+        }
+    }
+
+    @Test(arguments: [Direction.ltr, .rtl])
+    func centeredContentCollapsesItsGapsAtExactFit(_ direction: Direction) throws {
+        for width: Float in [244, 800] {
+            let rt = harness(width, 1) { k in
+                Toolbar<Int>(title: "Document")
+                    .leading(el().key("back").size(120, 24))
+                    .trailing(el().key("share").size(100, 24))
+                    .build(k).dir(direction)
+            }
+            let back = try info(rt, "back").rect
+            let share = try info(rt, "share").rect
+            let center = try info(rt, "toolbar-center").rect
+            let (left, right) = direction == .ltr ? (back, share) : (share, back)
+            #expect(abs(back[2] - 120) < 0.5 && abs(share[2] - 100) < 0.5)
+            #expect(abs(left[0] - 12) < 0.5)
+            #expect(abs(right[0] + right[2] - width + 12) < 0.5)
+            if width == 244 {
+                #expect(center[2] <= 0.5)
+                #expect(abs(left[0] + left[2] - right[0]) < 0.5)
+            } else {
+                #expect(abs(center[0] + center[2] / 2 - 400) < 0.5)
+                #expect(rt.isBareTitlebarDragRegion(at: Vec2(200, 24)))
+            }
+        }
+    }
+
+    @Test func oversizedCenterClipsHitsAtBothEdges() throws {
+        let rt = harness(420, 1) { k in
+            Toolbar<Int>()
+                .leading(el().key("back").size(120, 24).onPress { $0 += 1 })
+                .center(el().key("document").size(300, 24).minW(300).onPress { $0 += 10 })
+                .trailing(el().key("share").size(100, 24).onPress { $0 += 100 })
+                .build(k)
+        }
+        let left = try info(rt, "back").rect
+        let right = try info(rt, "share").rect
+        let center = try info(rt, "document")
+        #expect(center.rect[2] >= 299.5)
+        #expect(center.visible[0] >= left[0] + left[2] - 0.5)
+        #expect(center.visible[0] + center.visible[2] <= right[0] + 0.5)
+        let probes = [left[0] + left[2] - 10, right[0] + 10, center.visible[0] + center.visible[2] / 2]
+        for (index, x) in probes.enumerated() {
+            let point = Vec2(x, 24)
+            let t = Double(index + 1)
+            #expect(center.rect[0] < x && x < center.rect[0] + center.rect[2])
+            #expect(!rt.isBareTitlebarDragRegion(at: point))
+            rt.pointerMove(to: point, at: t)
+            rt.pointerDown(at: point, at: t + 0.01)
+            rt.pointerUp(at: point, at: t + 0.02)
+            _ = rt.frame(at: t + 0.03)
+            #expect(rt.state == [1, 101, 111][index])
+        }
+    }
+
     @Test func centeredWindowContentAndTabPrecedence() throws {
         let rt = harness(800, 1) { _ in
             WindowTitlebar<Int>().key("bar").tabs(el().key("old"))

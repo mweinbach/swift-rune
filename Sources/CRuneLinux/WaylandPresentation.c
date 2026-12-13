@@ -1,4 +1,5 @@
 #if defined(__linux__) && !defined(__ANDROID__)
+#include "RuneLinuxWayland.h"
 #include "WaylandPresentation.h"
 #include "../CSDL2/shim.h"
 #include <SDL2/SDL_syswm.h>
@@ -19,6 +20,7 @@ struct Feedback {
 };
 struct RuneLinuxPresentation {
     struct wl_display *display;
+    uint64_t display_generation;
     struct wl_surface *surface;
     struct wl_event_queue *queue;
     struct wl_registry *registry;
@@ -117,6 +119,8 @@ RuneLinuxPresentation *rune_presentation_for_surface(struct wl_display *display,
     RuneLinuxPresentation *p = calloc(1, sizeof *p);
     if (!p) return NULL;
     p->display = display;
+    p->display_generation = rune_linux_wayland_bind_display(display);
+    if (!p->display_generation) { free(p); return NULL; }
     p->surface = surface;
     p->queue = wl_display_create_queue(display);
     if (!p->queue) goto fail;
@@ -148,12 +152,13 @@ RuneLinuxPresentation *rune_linux_presentation_open(uint32_t window_id) {
 }
 
 void rune_linux_presentation_reset(RuneLinuxPresentation *p) {
-    if (!p) return;
+    if (!p || !rune_linux_wayland_display_matches(p->display, p->display_generation)) return;
     for (size_t i = 0; i < MaxPending; ++i) clear_feedback(&p->requests[i]);
     p->count = p->first = 0;
 }
 void rune_linux_presentation_close(RuneLinuxPresentation *p) {
     if (!p) return;
+    if (!rune_linux_wayland_display_matches(p->display, p->display_generation)) { free(p); return; }
     rune_linux_presentation_reset(p);
     if (p->presentation) {
         wl_proxy_marshal(p->presentation, 0);
@@ -165,7 +170,7 @@ void rune_linux_presentation_close(RuneLinuxPresentation *p) {
 }
 
 static bool dispatch(RuneLinuxPresentation *p) {
-    if (p->dead) return false;
+    if (p->dead || !rune_linux_wayland_display_matches(p->display, p->display_generation)) return false;
     if (wl_display_dispatch_queue_pending(p->display, p->queue) < 0 || wl_display_get_error(p->display))
         p->dead = true;
     return !p->dead;
@@ -205,7 +210,7 @@ uint64_t rune_linux_presentation_request(RuneLinuxPresentation *p, bool allow_fr
 }
 
 bool rune_linux_presentation_pending(RuneLinuxPresentation *p) {
-    if (!p || p->dead) return false;
+    if (!p || p->dead || !rune_linux_wayland_display_matches(p->display, p->display_generation)) return false;
     if (p->count) return true;
     for (size_t i = 0; i < MaxPending; ++i) if (p->requests[i].proxy) return true;
     return false;

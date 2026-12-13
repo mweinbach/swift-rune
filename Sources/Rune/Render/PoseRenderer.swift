@@ -42,8 +42,99 @@ struct PoseArmInput: Sendable {
             && frame.height <= Int(Int32.max) && frame.instances.count == plan.totalInstances
             && plan.isValidRenderLayout && frame.surfaces.isEmpty && frame.materials.isEmpty
             && frame.filters.isEmpty && frame.elementShaders.isEmpty && frame.elidedLayers.isEmpty
-            && !InstanceBytes.hasLayerOrEffect(frame.instances[...])
             && plan.validChrome(in: frame.instances, arming: true)
+            && stationaryScopes != nil
+    }
+
+    /// An isolated scope can be rasterized once at arm time only when
+    /// every marker and descendant stays on the same side of the moving
+    /// span. Dynamic scrollbar slots must remain direct root draws.
+    var stationaryScopes: [ClosedRange<Int>]? {
+        guard plan.isValidRenderLayout, frame.instances.count == plan.totalInstances else { return nil }
+        if !InstanceBytes.hasLayerOrEffect(frame.instances[...]) { return [] }
+        var scopes: [ClosedRange<Int>] = []
+        var depth = 0, start = 0
+        for i in frame.instances.indices {
+            let q = frame.instances[i]
+            switch q.primitiveKind {
+            case .effect, .backdropBlur, nil: return nil
+            case .layer:
+                // Side-table filters cannot be encoded from the arm stream.
+                guard q.params.w == 0 || q.params.w == 1 || q.params.w == layerAffineParam ||
+                        q.params.w == layerPerspectiveParam || q.params.w == layerFadeStopsParam,
+                      q.params.z.isFinite, q.params.z >= 0, q.fill.w.isFinite else { return nil }
+                if depth == 0 {
+                    guard q.layerBlendMode == .normal, q.layerBlend == .sourceOver else { return nil }
+                    start = i
+                }
+                depth += 1
+            case .layerEnd:
+                guard depth > 0 else { return nil }
+                depth -= 1
+                if depth == 0 {
+                    guard i < plan.retainedStart || start >= plan.retainedEnd else { return nil }
+                    let range = start...i
+                    guard !plan.chromeQuads().contains(where: { range.contains(Int($0.slot)) }) else { return nil }
+                    scopes.append(range)
+                }
+            default: break
+            }
+        }
+        return depth == 0 ? scopes : nil
+    }
+}
+
+/// A cropped stationary scope can be encoded with the ordinary layer
+/// renderer at arm time. Transforms use window coordinates, so preserve
+/// their full viewport when deriving the capture rectangle.
+struct PoseLayerCapture {
+    let range: ClosedRange<Int>
+    let rect: SIMD4<Float>
+
+    static func plan(_ input: PoseArmInput) -> [Self]? {
+        guard let ranges = input.stationaryScopes else { return nil }
+        if ranges.isEmpty { return [] }
+        let size = SIMD2<Float>(input.viewport)
+        let scan = LayerScopeScan(instances: input.frame.instances, viewport: size)
+        var result: [Self] = []
+        var budget = MAX_SUBTREE_CAPTURE_BYTES
+        for range in ranges {
+            guard let i = scan.indices[range.lowerBound] else { return nil }
+            let scope = scan.scopes[i]
+            guard scope.parent == nil, scope.begin == range.lowerBound, scope.end == range.upperBound,
+                  scope.vis.x.isFinite, scope.vis.y.isFinite, scope.vis.z.isFinite, scope.vis.w.isFinite else {
+                return nil
+            }
+            let full = scope.transform != nil || scope.free
+            let left = full ? 0 : max(0, scope.vis.x)
+            let top = full ? 0 : max(0, scope.vis.y)
+            let right = full ? size.x : min(size.x, scope.vis.z)
+            let bottom = full ? size.y : min(size.y, scope.vis.w)
+            let rect: SIMD4<Float>
+            if scope.planned == .hidden || right <= left || bottom <= top {
+                rect = .zero
+            } else {
+                guard let w = UInt64(exactly: right - left), let h = UInt64(exactly: bottom - top),
+                      w > 0, h > 0, h <= budget / 8 / w else { return nil }
+                budget -= w * h * 8
+                rect = SIMD4(left, top, right - left, bottom - top)
+            }
+            result.append(Self(range: range, rect: rect))
+        }
+        return result
+    }
+
+    func crop(_ frame: RenderFrame) -> RenderFrame {
+        var isolated = frame
+        isolated.instances = Array(frame.instances[range])
+        isolated.marks = frame.marks.count == frame.instances.count ? Array(frame.marks[range]) : []
+        isolated.clearColor = .zero
+        isolated.width = Int(rect.z)
+        isolated.height = Int(rect.w)
+        isolated.knownGlyphMaskUse = frame.knownGlyphMaskUse
+        isolated.baseGlyphUsedRows = frame.baseGlyphUsedRows
+        isolated.glyphPageRows = frame.glyphPageRows
+        return ScaledPaint(frame: isolated, scale: 1).translated(dx: -rect.x, dy: -rect.y).frame
     }
 }
 
@@ -138,6 +229,7 @@ final class PoseGpuState {
     // Chrome is allowed in the fixed prefix. Once slot zero was patched,
     // the armed frame's first instance no longer describes the GPU contents.
     private var changedGround = false
+    private var stationaryScopes: [ClosedRange<Int>] = []
     private var first: PoseChromeQuad?
     private var second: PoseChromeQuad?
 
@@ -165,6 +257,7 @@ final class PoseGpuState {
             bindingEpoch = UploadSerial.next()
         }
         armed = nil
+        stationaryScopes = []
         frame = nil
         first = nil
         second = nil
@@ -182,6 +275,7 @@ final class PoseGpuState {
     func install(_ input: PoseArmInput, format: UInt64) {
         let plan = input.plan
         frame = input.frame
+        stationaryScopes = input.stationaryScopes ?? []
         changedGround = false
         atlasEpoch = UploadSerial.next()
         bindingEpoch = UploadSerial.next()
@@ -205,7 +299,17 @@ final class PoseGpuState {
         guard let armed, let frame, armed.matches(plan), plan.isValidRenderLayout,
               frame.instances.count == plan.totalInstances, armed.atlasEpoch == atlasEpoch,
               armed.bindingEpoch == bindingEpoch else { return false }
-        return plan.validChrome(in: frame.instances, arming: false)
+        guard plan.validChrome(in: frame.instances, arming: false) else { return false }
+        for patch in plan.chromeQuads() {
+            let slot = Int(patch.slot)
+            var lo = 0, hi = stationaryScopes.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if stationaryScopes[mid].upperBound < slot { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < stationaryScopes.count && stationaryScopes[lo].contains(slot) { return false }
+        }
+        return true
     }
 
     func writes(_ plan: PosePlan) -> PoseWrites? {

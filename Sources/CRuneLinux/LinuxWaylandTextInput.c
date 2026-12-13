@@ -1,4 +1,5 @@
 #if defined(__linux__) && !defined(__ANDROID__)
+#include "RuneLinuxWayland.h"
 #include "CRuneLinux.h"
 #include "LinuxWaylandTextInput.h"
 
@@ -12,6 +13,7 @@
 // once per display without binding another seat or consuming its input.
 static _Thread_local struct {
     struct wl_display *display;
+    uint64_t display_generation;
     struct wl_registry *registry;
     struct wl_callback *sync;
     uint32_t seat, manager;
@@ -42,7 +44,7 @@ static void synced(void *data, struct wl_callback *callback, uint32_t serial) {
 // A callback on SDL's default queue runs after SDL has processed the
 // registry announcements. No blocking roundtrip or extra event pump.
 static void after_registry(void) {
-    if (input.sync) return;
+    if (input.sync || !rune_linux_wayland_display_matches(input.display, input.display_generation)) return;
     static const struct wl_callback_listener listener = { synced };
     input.sync = wl_display_sync(input.display);
     if (input.sync) wl_callback_add_listener(input.sync, &listener, NULL);
@@ -74,6 +76,8 @@ void rune_wayland_text_input_open(SDL_Window *window) {
         !info.info.wl.display) return;
     static const struct wl_registry_listener listener = { added, removed };
     input.display = info.info.wl.display;
+    input.display_generation = rune_linux_wayland_bind_display(input.display);
+    if (!input.display_generation) return;
     input.registry = wl_display_get_registry(input.display);
     if (!input.registry) return;
     wl_registry_add_listener(input.registry, &listener, NULL);
@@ -85,8 +89,10 @@ void rune_wayland_text_input_open(SDL_Window *window) {
 
 void rune_wayland_text_input_close(void) {
 #ifdef SDL_VIDEO_DRIVER_WAYLAND
-    if (input.sync) wl_callback_destroy(input.sync);
-    if (input.registry) wl_registry_destroy(input.registry);
+    if (rune_linux_wayland_display_matches(input.display, input.display_generation)) {
+        if (input.sync) wl_callback_destroy(input.sync);
+        if (input.registry) wl_registry_destroy(input.registry);
+    }
     SDL_zero(input);
 #endif
 }

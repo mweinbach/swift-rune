@@ -10,7 +10,7 @@ void rune_wayland_primary_global(struct RunePrimaryGlobals *, uint32_t name, con
 struct RuneWaylandPrimary *rune_wayland_primary_open(struct wl_registry *, struct wl_seat *, const struct RunePrimaryGlobals *,
                                                      struct wl_display *, struct wl_event_queue *);
 void rune_wayland_primary_close(struct RuneWaylandPrimary *);
-void rune_wayland_primary_abandon(struct RuneWaylandPrimary *);
+void rune_wayland_primary_abandon(struct RuneWaylandPrimary *, int display_alive);
 int rune_wayland_primary_owns(struct RuneWaylandPrimary *);
 int rune_wayland_primary_offer(struct RuneWaylandPrimary *, uint32_t serial, void *, RunePrimaryProvide, RuneMimeDispose);
 void rune_wayland_primary_serve(struct RuneWaylandPrimary *);

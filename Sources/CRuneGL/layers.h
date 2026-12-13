@@ -85,6 +85,12 @@ int rune_layers_marker(RuneGLLayers *layers, int kind, const float *primitive,
 int rune_layers_frame_marker(RuneGLLayers *layers, int kind, const float *adapted36,
                              const void *instance128, char *error, size_t capacity);
 int rune_layers_additive(const RuneGLLayers *layers);
+/* Isolated, immobile prefix and suffix scopes live as one resolved target each. */
+void rune_layers_pose_release(RuneGLLayers *layers);
+int rune_layers_pose_allocate(RuneGLLayers *layers, size_t count);
+int rune_layers_pose_close(RuneGLLayers *layers, size_t index, char *error, size_t capacity);
+int rune_layers_pose_ready(const RuneGLLayers *layers, size_t count);
+int rune_layers_pose_composite(RuneGLLayers *layers, size_t index);
 /* Rewind the ordered layer plan for a new damage rect. Applies only to
  * final root composites. Negative right/bottom clear the restriction. */
 void rune_layers_damage_clip(RuneGLLayers *layers, int left, int top, int right, int bottom);

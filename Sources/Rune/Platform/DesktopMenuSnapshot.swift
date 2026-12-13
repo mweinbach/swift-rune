@@ -72,7 +72,7 @@ struct DesktopMenuEntry: Sendable {
     let accelerator: Chord?
     let submenu: [DesktopMenuEntry]?
 
-    fileprivate init<State>(_ item: NativeMenuItem<State>) {
+    init<State>(_ item: NativeMenuItem<State>) {
         id = item.id
         title = item.title
         accessKey = item.accessKeyChar

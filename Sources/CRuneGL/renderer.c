@@ -36,11 +36,12 @@ typedef struct {
     GLuint glyph;
     RuneGLImageView image;
     int lcd;
+    size_t stationary;
 } RuneGLPoseRun;
 
 typedef struct {
     RuneGLPoseRun *runs;
-    size_t used, capacity, prefix_end, retained_end, total;
+    size_t used, capacity, prefix_end, retained_end, total, stationary_count;
     int width, height, srgb, pending, collecting, refused, lcd;
     uint64_t generation;
     const float *projection;
@@ -755,7 +756,7 @@ size_t rune_gl_linked_program_count(const RuneGL *r) {
 }
 
 size_t rune_gl_layer_cpu_bytes(const RuneGL *renderer) {
-    return renderer ? rune_layers_cpu_bytes(renderer->layers) : 0;
+    return renderer ? rune_layers_cpu_bytes(renderer->layers) + renderer->pose.capacity * sizeof(RuneGLPoseRun) : 0;
 }
 
 RuneGLBlurAtlasStats rune_gl_blur_atlas_stats(const RuneGL *r) {
@@ -1938,6 +1939,7 @@ static int only_atlas_lcd(const void *instances, size_t start, size_t count) {
 
 void rune_gl_disarm_pose(RuneGL *r) {
     if (!r || r->drawing) return;
+    rune_layers_pose_release(r->layers);
     free(r->pose.runs);
     r->pose = (RuneGLPose){0};
 }
@@ -1946,6 +1948,8 @@ int rune_gl_prepare_pose(RuneGL *r, uint32_t prefix_end, uint32_t retained_end, 
     if (!r || r->drawing || !rune_production_supports_pose(r->production) ||
         r->springs.tracks || r->springs.ids || count > INT_MAX ||
         prefix_end > retained_end || retained_end > count) return 0;
+    rune_layers_pose_release(r->layers);
+    r->pose.stationary_count = 0;
     r->pose.generation = 0;
     r->pose.pending = 1;
     r->pose.prefix_end = prefix_end;
@@ -1957,6 +1961,7 @@ int rune_gl_prepare_pose(RuneGL *r, uint32_t prefix_end, uint32_t retained_end, 
 int rune_gl_pose_armed(const RuneGL *r, int width, int height, int srgb_blend) {
     return r && !r->drawing && !r->pose.pending && !r->springs.tracks && !r->springs.ids &&
            r->pose.generation && r->pose.generation == r->receipt.generation &&
+           rune_layers_pose_ready(r->layers, r->pose.stationary_count) &&
            width == r->pose.width && height == r->pose.height && srgb_blend == r->pose.srgb;
 }
 
@@ -1975,7 +1980,7 @@ static void collect_pose_run(RuneGL *r, const void *instances, GLuint glyph, Run
         p->runs = runs;
     }
     int lcd = (r->outline_program || r->lcd_program) && batch_has_lcd_glyph(instances, start, count);
-    p->runs[p->used++] = (RuneGLPoseRun){start, count, glyph, image, lcd};
+    p->runs[p->used++] = (RuneGLPoseRun){start, count, glyph, image, lcd, 0};
 }
 
 static void draw_pipeline(RuneGL *r, const void *instances, GLuint glyph_texture, RuneGLImageView image_texture,
@@ -2521,6 +2526,46 @@ static void prepare_root(RuneGL *r, int width, int height, GLint *destination, G
     prepare_unpack(gl, 0);
 }
 
+/* Draw layer interiors once into their normal attachments while recording
+ * direct roots. A static run then samples the detached target on every pose. */
+static int collect_stationary_pose(RuneGL *r, const void *instances, int width, int height, int srgb,
+                                   char *error, size_t size) {
+    RuneGLPose *p = &r->pose;
+    if (!rune_layers_frame(r->layers, width, height, srgb, 1, error, size) ||
+        !rune_layers_plan(r->layers, instances, p->total, width, height, error, size)) return 0;
+    if (!rune_layers_pose_allocate(r->layers, p->stationary_count))
+        return fail(error, size, "Cannot allocate Rune pose targets");
+    rune_layers_cache_begin(r->layers, NULL, 0);
+    rune_layers_damage_clip(r->layers, 0, 0, -1, -1);
+    size_t first = 0, start = 0, depth = 0, next = 0;
+    for (size_t i = 0; i <= p->total; ++i) {
+        float marker[36];
+        const float *instance = i == p->total ? NULL : (const float *)instances + i * 32;
+        int kind = instance ? rune_production_marker(instance, marker) : 0;
+        if (!kind && i != p->prefix_end && i != p->retained_end && i != p->total) continue;
+        p->collecting = !depth;
+        draw_visible_batch(r, instances, 1, width, height, srgb, depth > 0, first, i - first);
+        p->collecting = 0;
+        first = i;
+        if (!kind) continue;
+        if (kind == 8) {
+            if (!depth) start = i;
+            ++depth;
+        }
+        if (kind == 9 && depth == 1) {
+            if (!rune_layers_pose_close(r->layers, next, error, size)) return 0;
+            collect_pose_run(r, instances, 0, (RuneGLImageView){0}, start, 0);
+            if (p->refused) return fail(error, size, "Cannot record Rune stationary layer");
+            RuneGLPoseRun *run = &p->runs[p->used - 1];
+            run->stationary = ++next;
+            run->count = i + 1 - start;
+        } else if (!rune_layers_frame_marker(r->layers, kind, marker, instance, error, size)) return 0;
+        if (kind == 9) --depth;
+        first = i + 1;
+    }
+    return next == p->stationary_count && rune_layers_pose_ready(r->layers, next);
+}
+
 static int collect_pose(RuneGL *r, const void *instances, int width, int height, int srgb,
                         char *error, size_t size) {
     RuneGLPose *p = &r->pose;
@@ -2529,11 +2574,34 @@ static int collect_pose(RuneGL *r, const void *instances, int width, int height,
     p->srgb = srgb;
     p->used = 0;
     p->refused = 0;
-    p->collecting = 1;
-    draw_visible_batch(r, instances, 1, width, height, srgb, 0, 0, p->prefix_end);
-    draw_visible_batch(r, instances, 1, width, height, srgb, 0, p->prefix_end, p->retained_end - p->prefix_end);
-    draw_visible_batch(r, instances, 1, width, height, srgb, 0, p->retained_end, p->total - p->retained_end);
-    p->collecting = 0;
+    p->stationary_count = 0;
+    size_t depth = 0;
+    for (size_t i = 0; i < p->total; ++i) {
+        const float *q = (const float *)instances + i * 32;
+        const float kind = q[17];
+        if (kind == 12 || kind == 13 || (kind == 8 && q[19] == 7))
+            return fail(error, size, "Effects cannot be retained in a Rune pose");
+        if (depth && (i == p->prefix_end || i == p->retained_end))
+            return fail(error, size, "Rune pose splits a stationary scope");
+        if (kind != 8 && kind != 9) continue;
+        if (i >= p->prefix_end && i < p->retained_end)
+            return fail(error, size, "Rune pose contains a moving layer");
+        if (kind == 8) {
+            if (!depth) ++p->stationary_count;
+            ++depth;
+        } else if (depth) --depth;
+        else return fail(error, size, "Unexpected Rune pose layer end");
+    }
+    if (depth) return fail(error, size, "Unbalanced Rune pose layer");
+    if (p->stationary_count) {
+        if (!collect_stationary_pose(r, instances, width, height, srgb, error, size)) return 0;
+    } else {
+        p->collecting = 1;
+        draw_visible_batch(r, instances, 1, width, height, srgb, 0, 0, p->prefix_end);
+        draw_visible_batch(r, instances, 1, width, height, srgb, 0, p->prefix_end, p->retained_end - p->prefix_end);
+        draw_visible_batch(r, instances, 1, width, height, srgb, 0, p->retained_end, p->total - p->retained_end);
+        p->collecting = 0;
+    }
     if (p->refused) return fail(error, size, "Cannot retain Rune pose bindings");
     if (r->check_errors && !check_gl(&r->gl, "Preparing Rune pose", error, size)) return 0;
     if (!p->total && !r->receipt.generation) r->receipt.generation = 1;
@@ -2554,6 +2622,13 @@ int rune_gl_draw_pose(RuneGL *r, const float clear[4], const float projection[4]
         uint32_t slot = slots[i];
         if (slot >= p->total || (slot >= p->prefix_end && slot < p->retained_end) ||
             (i && slot == slots[0])) return fail(error, size, "Invalid Rune pose chrome slot");
+        if (p->stationary_count) {
+            for (size_t j = 0; j < p->used; ++j) {
+                const RuneGLPoseRun *run = &p->runs[j];
+                if (run->stationary && slot >= run->start && slot - run->start < run->count)
+                    return fail(error, size, "Cannot patch an isolated Rune pose target");
+            }
+        }
     }
     const RuneGLAPI *gl = &r->gl;
     GLint destination = 0, previous_read = 0;
@@ -2582,6 +2657,15 @@ int rune_gl_draw_pose(RuneGL *r, const float clear[4], const float projection[4]
         int scissored = 0;
         for (size_t i = 0; i < p->used; ++i) {
             RuneGLPoseRun run = p->runs[i];
+            if (run.stationary) {
+                if (scissored) { gl->Disable(GL_SCISSOR_TEST); scissored = 0; }
+                p->projection = NULL;
+                if (!rune_layers_pose_composite(r->layers, run.stationary - 1)) {
+                    success = fail(error, size, "Missing Rune pose target");
+                    break;
+                }
+                continue;
+            }
             if (r->ground_cleared && p->prefix_end && !run.start && run.count) {
                 ++run.start;
                 if (!--run.count) continue;
@@ -2601,7 +2685,7 @@ int rune_gl_draw_pose(RuneGL *r, const float clear[4], const float projection[4]
         }
         p->projection = NULL;
         if (scissored) gl->Disable(GL_SCISSOR_TEST);
-        success = rune_layers_present(r->layers, (GLuint)destination, error, size);
+        if (success) success = rune_layers_present(r->layers, (GLuint)destination, error, size);
         if (success && r->check_errors) success = check_gl(gl, "Drawing Rune pose", error, size);
     }
     r->drawing = 0;
@@ -2843,7 +2927,16 @@ static int render(RuneGL *r, int production, int width, int height, const float 
         r->receipt.count = production ? count : 0;
         r->receipt.partial = partial;
     }
-    if (preparing) return collect_pose(r, instances, width, height, srgb_blend, error, size);
+    if (preparing) {
+        r->drawing = 1;
+        int armed = collect_pose(r, instances, width, height, srgb_blend, error, size);
+        r->drawing = 0;
+        if (!r->es) gl->Disable(GL_FRAMEBUFFER_SRGB);
+        gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)destination);
+        gl->BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read_framebuffer);
+        if (!armed) rune_gl_disarm_pose(r);
+        return armed;
+    }
     int checking = 0, scrolled = 0;
     int compare = damage > 0 && r->loop_check.device && !r->capture_load && !rune_layers_floating_root(r->layers);
     r->drawing = 1;

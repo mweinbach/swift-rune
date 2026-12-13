@@ -1,5 +1,6 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 #define _GNU_SOURCE
+#include "RuneLinuxWayland.h"
 #include "wayland_clipboard.h"
 #include "RuneClipboardWatch.h"
 #include "wayland_primary.h"
@@ -54,6 +55,7 @@ struct ActivationInput {
 };
 struct RuneWaylandBoard {
     struct wl_display *display; /* borrowed from SDL or GTK */
+    uint64_t display_generation;
     bool overlay, dead, watching;
     /* A button or key release can offer a selection, but it cannot start
        a drag. Never revive an older event after this input leaves. */
@@ -259,7 +261,7 @@ static void source_send(void *data, struct wl_data_source *proxy, const char *ty
 }
 static void free_source(struct Source *src) {
     if (!src) return;
-    if (src->proxy) {
+    if (src->proxy && rune_linux_wayland_display_matches(src->board->display, src->board->display_generation)) {
         if (src->board->dead) wl_proxy_destroy((struct wl_proxy *)src->proxy);
         else wl_data_source_destroy(src->proxy);
     }
@@ -303,7 +305,7 @@ static const struct wl_data_offer_listener offer_events = {
 static void free_offer(struct RuneWaylandBoard *b, struct Offer *offer) {
     if (!offer) return;
     b->offers = g_list_remove(b->offers, offer);
-    if (offer->proxy) {
+    if (offer->proxy && rune_linux_wayland_display_matches(b->display, b->display_generation)) {
         if (b->dead) wl_proxy_destroy((struct wl_proxy *)offer->proxy);
         else wl_data_offer_destroy(offer->proxy);
     }
@@ -711,6 +713,8 @@ static struct RuneWaylandBoard *open_display(struct wl_display *display, bool ov
     struct RuneWaylandBoard *b = g_new0(struct RuneWaylandBoard, 1);
     b->keymap_fd = -1;
     b->display = display;
+    b->display_generation = rune_linux_wayland_bind_display(display);
+    if (!b->display_generation) { g_free(b); return NULL; }
     b->overlay = overlay;
     changed(b);
     b->queue = wl_display_create_queue(b->display);
@@ -756,10 +760,11 @@ static void abandon(struct RuneWaylandBoard *b) {
     b->dead = true;
     changed(b);
     free_source(b->source); b->source = NULL;
-    rune_wayland_primary_abandon(b->primary); b->primary = NULL;
+    rune_wayland_primary_abandon(b->primary, rune_linux_wayland_display_matches(b->display, b->display_generation));
+    b->primary = NULL;
 }
 int rune_wayland_board_dead(struct RuneWaylandBoard *b) {
-    if (b && !b->dead && wl_display_get_error(b->display)) abandon(b);
+    if (b && !b->dead && (!rune_linux_wayland_display_matches(b->display, b->display_generation) || wl_display_get_error(b->display))) abandon(b);
     return !b || b->dead;
 }
 int rune_wayland_board_focused(struct RuneWaylandBoard *b) {
@@ -777,7 +782,8 @@ int rune_wayland_board_owns_primary(struct RuneWaylandBoard *b) {
 void rune_wayland_board_close(struct RuneWaylandBoard *b) {
     if (!b) return;
     g_clear_pointer(&b->activation_inputs, g_hash_table_unref);
-    if (rune_wayland_board_dead(b) && b->overlay) {
+    const bool alive = rune_linux_wayland_display_matches(b->display, b->display_generation);
+    if (rune_wayland_board_dead(b) && alive) {
         /* The layer display is borrowed. Free libwayland client-side
            records only, never issue destroy/release calls on a dead fd. */
         if (b->device) wl_data_device_destroy(b->device);
@@ -786,18 +792,19 @@ void rune_wayland_board_close(struct RuneWaylandBoard *b) {
         if (b->touch) wl_touch_destroy(b->touch);
         b->device = NULL; b->keyboard = NULL; b->pointer = NULL; b->touch = NULL;
     }
-    rune_pointer_close(&b->controls);
+    if (alive) rune_pointer_close(&b->controls);
     g_queue_clear_full(&b->wheels, g_free);
-    if (b->wheel_pointer) wl_pointer_release(b->wheel_pointer);
+    if (alive && b->wheel_pointer) wl_pointer_release(b->wheel_pointer);
     if (b->watching) SDL_DelEventWatch(count_presses, b);
     if (b->keymap_fd >= 0) close(b->keymap_fd);
     xkb_state_unref(b->key_state);
     rune_wayland_primary_close(b->primary);
     rune_wayland_payload_close(b->target.payload);
     b->target.payload = NULL;
-    if (!b->overlay) rune_wayland_drop_disconnect(b->display);
+    if (!b->overlay) rune_wayland_drop_disconnect(b->display, b->display_generation);
     while (b->offers) free_offer(b, b->offers->data);
     free_source(b->source);
+    if (!alive) { g_free(b); return; }
     if (b->device) wl_data_device_release(b->device);
     if (b->manager) wl_data_device_manager_destroy(b->manager);
     if (b->shm) wl_shm_destroy(b->shm);
@@ -1037,7 +1044,7 @@ int rune_wayland_board_offer_primary(struct RuneWaylandBoard *b, void *context,
     return 1;
 }
 void rune_wayland_board_serve_primary(struct RuneWaylandBoard *b) {
-    if (b && !b->dead) rune_wayland_primary_serve(b->primary);
+    if (!rune_wayland_board_dead(b)) rune_wayland_primary_serve(b->primary);
 }
 void rune_wayland_board_write_primary(struct RuneWaylandBoard *b, const uint8_t *bytes, size_t count) {
     prepare_primary(b);

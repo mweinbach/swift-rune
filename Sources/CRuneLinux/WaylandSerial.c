@@ -11,7 +11,7 @@ static void observe_surface(RuneLinuxPopupGroup *group, RuneLinuxSerialEvent eve
     if (!id) return;
     for (RuneLinuxPopupGroup *g = sources; g; g = g->wl->next_source) {
         struct PopupWaylandGroup *wl = g->wl;
-        if (wl->display != group->wl->display) continue;
+        if (wl->display_generation != group->wl->display_generation || !popup_wl_alive(wl)) continue;
         // Apply any queued key/enter before invalidating it. A later
         // activation request must not replay input from a retired surface.
         if (g != group && !wl_display_get_error(wl->display))
@@ -44,7 +44,7 @@ void rune_linux_popups_serial_observer(RuneLinuxPopupGroup *group, void *context
     }
     wl->serial_observer = observer;
     wl->serial_context = context;
-    if (observer) {
+    if (observer && popup_wl_alive(wl)) {
         wl->owner_id = popup_wl_id(wl->owner);
         wl->next_source = sources;
         sources = group;
@@ -56,7 +56,7 @@ void rune_linux_popups_focus(RuneLinuxPopupGroup *group, bool focused) {
     struct PopupWaylandGroup *wl = group->wl;
     if (focused) {
         for (RuneLinuxPopupGroup *g = sources; g; g = g->wl->next_source)
-            if (g->wl->display == wl->display) g->wl->focused = g == group;
+            if (g->wl->display_generation == wl->display_generation) g->wl->focused = g == group;
     } else {
         wl->focused = false;
         observe_surface(group, RuneSerialFocusLost, wl->owner, wl->owner_id);
@@ -67,7 +67,7 @@ static struct wl_surface *resolve_source(RuneLinuxPopupGroup *group, uint32_t id
     struct wl_surface *fallback = group->wl->owner;
     for (RuneLinuxPopupGroup *g = sources; g; g = g->wl->next_source) {
         struct PopupWaylandGroup *wl = g->wl;
-        if (wl->display != group->wl->display) continue;
+        if (wl->display_generation != group->wl->display_generation || !popup_wl_alive(wl)) continue;
         if (wl->focused) fallback = wl->owner;
         if (!id) continue;
         if (wl->owner_id == id) return wl->owner;
@@ -83,9 +83,9 @@ struct wl_seat *popup_wl_activation_input(RuneLinuxPopupGroup *group, RuneLinuxS
     // Use the oldest active listener. Only dispatch already-read messages.
     RuneLinuxPopupGroup *listener = group;
     for (RuneLinuxPopupGroup *g = sources; g; g = g->wl->next_source)
-        if (g->wl->display == group->wl->display) listener = g;
+        if (g->wl->display_generation == group->wl->display_generation && popup_wl_alive(g->wl)) listener = g;
     struct PopupWaylandGroup *wl = listener->wl;
-    if (!wl->serial_observer) return NULL;
+    if (!wl->serial_observer || !popup_wl_alive(wl)) return NULL;
     if (listener != group && wl_display_dispatch_queue_pending(wl->display, wl->queue) < 0) return NULL;
     if (!wl->serial_observer(wl->serial_context, RuneSerialActivation, 0, 0, 0, false, input)) return NULL;
     struct wl_seat *seat = popup_wl_live_seat(listener, input->seat);
@@ -97,6 +97,7 @@ struct wl_seat *popup_wl_activation_input(RuneLinuxPopupGroup *group, RuneLinuxS
 // popups. Keyboard releases and focus changes use different rules from
 // activation. A seat loss can expose an earlier press on another seat.
 bool popup_wl_latest(RuneLinuxPopupGroup *group, RuneLinuxPopupInput *out) {
+    if (!popup_wl_alive(group->wl)) return false;
     struct PopupWaylandGroup *wl = group->wl;
     if (wl->serial_observer) {
         RuneLinuxSerialValue input = {0};

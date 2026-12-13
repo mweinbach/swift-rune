@@ -207,6 +207,7 @@ static void check_client(int fd) {
     assert(!displays);
     wl_surface_destroy(first);
     assert(wl_display_roundtrip(display) >= 0);
+    rune_linux_wayland_mark_display_dead(display);
     wl_display_disconnect(display);
 }
 

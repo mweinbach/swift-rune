@@ -1,5 +1,9 @@
 import Foundation
 
+#if os(Linux)
+import CRuneLinux
+#endif
+
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -427,6 +431,8 @@ public enum QuitLifecycle {
         #endif
         #if os(Windows)
         WindowsSystemTray.removeAll()
+        #elseif os(Linux)
+        rune_linux_menu_shutdown()
         #elseif os(macOS)
         if Thread.isMainThread {
             MainActor.assumeIsolated { SystemTray.removeAllMacOSTrays() }

@@ -14,6 +14,7 @@ struct EmbedPreStepTests {
         var received: [Int] = []
         var wait: TimeInterval = 0
         var valid = true
+        var unchanged = false
         var events: [FrameStageEvent] = []
 
         func host() -> LayerHost<Int> {
@@ -32,6 +33,8 @@ struct EmbedPreStepTests {
                     _ = host.runtime.frame(at: now)
                     host.frameTiming.didUpdate(host.runtime, at: now)
                     return host.runtime.state
+                }, unchanged: { _ in
+                    self.unchanged && self.blend == self.configuredBlend && !self.needsRead
                 }, configure: { frame, release in
                     self.log.append(frame == nil ? "probe" : "configure")
                     if let frame {
@@ -60,6 +63,30 @@ struct EmbedPreStepTests {
                 })
             }
         }
+    }
+
+    @Test func unchangedStepsOnceAndKeepsBlendChangesAndRecoveryLive() {
+        let probe = Probe()
+        let host = probe.host()
+        #expect(probe.draw(host, at: 0).drew)
+        let before = host.runtime.state
+        probe.unchanged = true
+        let skipped = probe.draw(host, at: 1)
+        #expect(!skipped.drew && probe.log == ["step"])
+        #expect(host.runtime.state == before + 1)
+        #expect(host.surfaceHealth == .ready)
+        probe.blend.toggle()
+        #expect(probe.draw(host, at: 2).drew)
+        #expect(probe.log == ["step", "configure", "blend", "acquire", "present"])
+        probe.unchanged = false
+        probe.failure = .timeout
+        for i in 0..<Int(EmbedSurfaceHealth.maxLostRetries) {
+            _ = probe.draw(host, at: Double(i) + 3)
+        }
+        probe.unchanged = true
+        probe.failure = nil
+        #expect(probe.draw(host, at: 20).drew)
+        #expect(probe.log == ["probe", "acquire", "step", "configure", "present"])
     }
 
     @Test func blendAndCopyChangesLandBeforeOneAcquisition() {

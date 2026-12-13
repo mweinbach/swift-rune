@@ -5,22 +5,27 @@ import Testing
 struct LiveTests {
     @Test func replacingLatestPreservesWindowOrderBinsAndBreachBits() {
         var h = LatencyHistogram(budget: .milliseconds(5))
-        #expect(!h.replaceLatest(.milliseconds(10)))
+        let empty = h.replaceLatest(.milliseconds(10))
+        #expect(!empty)
         h.push(.milliseconds(1))
         for _ in 1..<latencyWindow { h.push(.milliseconds(2)) }
-        #expect(h.replaceLatest(.milliseconds(7)))
+        let replacedTail = h.replaceLatest(.milliseconds(7))
+        #expect(replacedTail)
         #expect(h.count == latencyWindow && h.breaches == 1)
         #expect(h.mean == .nanoseconds(2_004_000))
         #expect(h.max == .milliseconds(7))
         h.push(.milliseconds(2))
         #expect(h.mean == .nanoseconds(2_005_000))
-        #expect(h.replaceLatest(.milliseconds(5)))
+        let atLimit = h.replaceLatest(.milliseconds(5))
+        #expect(atLimit)
         #expect(h.breaches == 2)
-        #expect(h.replaceLatest(.zero))
+        let resetTail = h.replaceLatest(.zero)
+        #expect(resetTail)
         #expect(h.breaches == 1)
         #expect(h.quantile(.p50)?.contains(.milliseconds(2)) == true)
         h.clear()
-        #expect(!h.replaceLatest(.seconds(1)))
+        let afterClear = h.replaceLatest(.seconds(1))
+        #expect(!afterClear)
     }
 
     @Test func latencyHistogramMatchesExactSortedNearestRankThroughEvictions() throws {

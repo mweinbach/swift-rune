@@ -1,5 +1,6 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 #define _POSIX_C_SOURCE 200809L
+#include "RuneLinuxWayland.h"
 #include "RuneWaylandExport.h"
 #include <SDL_syswm.h>
 #include <errno.h>
@@ -51,6 +52,7 @@ struct ExportEntry {
 };
 struct RuneWaylandExport {
     struct wl_display *display;
+    uint64_t display_generation;
     struct wl_event_queue *queue;
     struct wl_proxy *exporter;
     struct ExportEntry *entries;
@@ -112,20 +114,23 @@ static void handle(void *data, struct wl_proxy *proxy, const char *value) {
 static const struct { void (*handle)(void *, struct wl_proxy *, const char *); } export_events = { handle };
 
 static void release_entries(RuneWaylandExport *c, int send) {
+    const bool alive = rune_linux_wayland_display_matches(c->display, c->display_generation);
     while (c->entries) {
         struct ExportEntry *entry = c->entries;
         c->entries = entry->next;
-        if (send) wl_proxy_marshal(entry->object, 0);
-        wl_proxy_destroy(entry->object);
+        if (alive) {
+            if (send) wl_proxy_marshal(entry->object, 0);
+            wl_proxy_destroy(entry->object);
+        }
         free(entry->handle);
         free(entry);
     }
-    if (c->exporter) {
+    if (alive && c->exporter) {
         if (send) wl_proxy_marshal(c->exporter, 0);
         wl_proxy_destroy(c->exporter);
-        c->exporter = NULL;
     }
-    if (c->queue) wl_event_queue_destroy(c->queue);
+    c->exporter = NULL;
+    if (alive && c->queue) wl_event_queue_destroy(c->queue);
     c->queue = NULL;
 }
 
@@ -138,7 +143,7 @@ void rune_wayland_export_disarm(RuneWaylandExport *c) {
 }
 int rune_wayland_export_dead(RuneWaylandExport *c) {
     if (!c || !c->display) return 1;
-    if (!wl_display_get_error(c->display)) return 0;
+    if (rune_linux_wayland_display_matches(c->display, c->display_generation) && !wl_display_get_error(c->display)) return 0;
     rune_wayland_export_disarm(c);
     return 1;
 }
@@ -157,6 +162,7 @@ RuneWaylandExport *rune_wayland_export_open(uintptr_t display) {
     RuneWaylandExport *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->display = (struct wl_display *)display;
+    c->display_generation = rune_linux_wayland_bind_display(c->display);
     if (rune_wayland_export_dead(c)) { free(c); return NULL; }
     c->queue = wl_display_create_queue(c->display);
     struct wl_display *wrapper = c->queue ? wl_proxy_create_wrapper(c->display) : NULL;

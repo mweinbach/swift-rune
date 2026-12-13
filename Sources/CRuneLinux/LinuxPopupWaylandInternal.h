@@ -1,11 +1,13 @@
 #pragma once
 #if defined(__linux__) && !defined(__ANDROID__)
+#include "RuneLinuxWayland.h"
 #include "LinuxPopupInternal.h"
 #include <wayland-client.h>
 #include <wayland-egl.h>
 
 struct PopupWaylandGroup {
     struct wl_display *display;
+    uint64_t display_generation;
     struct wl_event_queue *queue;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
@@ -22,6 +24,10 @@ struct PopupWaylandGroup {
     struct wl_callback *registrySync;
     bool ready, inputs_active, display_dead;
 };
+
+static inline bool popup_wl_alive(const struct PopupWaylandGroup *wl) {
+    return wl && rune_linux_wayland_display_matches(wl->display, wl->display_generation);
+}
 
 struct PopupWayland {
     struct wl_surface *surface;

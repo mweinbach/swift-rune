@@ -137,6 +137,10 @@ public struct AndroidSurfaceConfiguration: Equatable, Sendable {
 
 /// Pure swapchain acquisition and resize guards (`platform/android/surface.rs`).
 public enum AndroidSurfaceGuard {
+    static func canSkipUnchangedBeforeAcquire(surfacePresented: Bool, hasCompositor: Bool, gpuLost: Bool) -> Bool {
+        surfacePresented && !hasCompositor && !gpuLost
+    }
+
     static func reportFailure(_ message: String) {
         Diagnostic.emit(.surface, .error, .surfaceConfigureFailed, message: message)
         #if os(Android)

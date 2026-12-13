@@ -416,29 +416,43 @@ struct ElShellSliceTests {
                     .pills(s.pills.map { PillChip($0, style: PillStyle.default) })
             ])
         }
+        // The authored range is 4..<13. The rendered node inserts a
+        // three-byte bidi isolate before the chip but excludes it from its label.
+        func checkReviewerPill() throws {
+            let node = try #require(rt8.renderNode(forKey: "t"))
+            #expect(node.pillChips.count == 1)
+            let chip = try #require(node.pillChips.first)
+            let content = try #require(node.plainText)
+            #expect(content.hasPrefix("ask \u{2068}@reviewer\u{2069}"))
+            let bytes = Array(content.utf8)
+            try #require(chip.range == 7..<16)
+            try #require(bytes.count >= chip.range.upperBound)
+            #expect(String(decoding: bytes[chip.range], as: UTF8.self) == "@reviewer")
+        }
         _ = rt8.frame(at: 0.0)
+        try checkReviewerPill()
         var prevW = try #require(rt8.element(byKey: "t")?.rect[2])
         for more in [" to", " look at", " the é diff"] {
             rt8.update { s, _ in s.body.append(more) }
             _ = rt8.frame(at: 0.02)
-            let n = try #require(rt8.renderNode(forKey: "t"))
-            #expect(n.pillChips.count == 1)
-            #expect(n.pillChips[0].range == 4..<13)
+            try checkReviewerPill()
             let curW = try #require(rt8.element(byKey: "t")?.rect[2])
             #expect(curW >= prevW)
             prevW = curW
         }
         let eByte = rt8.state.body.utf8.distance(from: rt8.state.body.utf8.startIndex, to: rt8.state.body.firstIndex(of: "é")!.samePosition(in: rt8.state.body.utf8)!)
         rt8.update { s, _ in
-            s.pills = [4..<13, (eByte + 1)..<(eByte + 2), 30..<400, 20..<20]
+            s.pills = [4..<13, 5..<10, (eByte + 1)..<(eByte + 2), 30..<400, 20..<20]
         }
         let fBad = rt8.frame(at: 0.04)
+        try checkReviewerPill()
         // Only the one valid pill emits a pill background quad
         let pillQuadsBad = fBad.primitives.filter { $0.params.y == Float(PrimitiveKind.roundedRect.rawValue) }
         #expect(pillQuadsBad.count == 1)
 
         rt8.update { s, _ in s.body = String(s.body.prefix(8)) }
         let fShort = rt8.frame(at: 0.06)
+        #expect(rt8.renderNode(forKey: "t")?.pillChips.isEmpty == true)
         let pillQuadsShort = fShort.primitives.filter { $0.params.y == Float(PrimitiveKind.roundedRect.rawValue) }
         #expect(pillQuadsShort.isEmpty)
     }

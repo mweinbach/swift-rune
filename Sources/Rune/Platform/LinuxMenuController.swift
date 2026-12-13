@@ -1,10 +1,12 @@
 #if os(Linux)
-/// Main-loop state for the application menu drawn inside each SDL window.
+/// Main-loop state for a global menu and its in-window fallback.
 final class LinuxApplicationMenu<State> {
     private let shared: AppShared<State>
     private let applicationTitle: String
     let fitsContentHeight: Bool
     private var snapshot: DesktopMenuSnapshot?
+    private let global = LinuxGlobalMenu()
+    private(set) var exported = false
     private(set) var activeSection: Int?
     private(set) var activeItem: Int?
     private(set) var activePath: [Int] = []
@@ -21,12 +23,40 @@ final class LinuxApplicationMenu<State> {
         self.fitsContentHeight = fitsContentHeight
     }
 
-    var sections: [DesktopMenuSection] { snapshot?.sections ?? [] }
+    var sections: [DesktopMenuSection] { exported ? [] : (snapshot?.sections ?? []) }
     var revision: UInt64 { snapshot?.revision ?? 0 }
 
+    func attach(to window: OpaquePointer) {
+        global.attach(window)
+        let current = AppMenuBridge.snapshot(for: shared)
+        global.update(current.items, revision: current.revision)
+        pollNative()
+    }
+
+    func detach() {
+        global.detach()
+        applyExportState(LinuxMenuExportState())
+    }
+
+    func pollNative() {
+        let state = global.poll { id, revision in
+            _ = AppMenuBridge.fireIfCurrent(id: id, revision: revision, for: shared)
+        }
+        applyExportState(state)
+    }
+
+    func applyExportState(_ state: LinuxMenuExportState) {
+        guard exported != state.isExported else { return }
+        dismiss()
+        exported = state.isExported
+        runtime?.setHasNativeMenubar(exported)
+    }
+
     func refresh() {
-        guard let update = AppMenuBridge.desktopSnapshot(for: shared, applicationTitle: applicationTitle,
-                                                         after: snapshot?.revision) else { return }
+        let current = AppMenuBridge.snapshot(for: shared)
+        guard current.revision != snapshot?.revision else { return }
+        let update = DesktopMenuSnapshot(revision: current.revision, items: current.items,
+                                         applicationTitle: applicationTitle)
         let oldSection = activeSection.map { sections[$0] }
         let oldItem = activeItem.map { activeEntries[$0].id }
         var oldPath: [String] = []
@@ -54,6 +84,8 @@ final class LinuxApplicationMenu<State> {
                 dismiss()
             }
         }
+        global.update(current.items, revision: current.revision)
+        pollNative()
         runtime?.markNeedsCommit()
     }
 
@@ -192,7 +224,12 @@ final class LinuxApplicationMenu<State> {
     }
 
     func matching(_ event: KeyEvent) -> DesktopMenuEntry? {
-        snapshot?.matching(event, on: .linux)
+        matching(physical: nil, logical: event, mods: event.mods)
+    }
+
+    func matching(physical: PhysicalKeyCode?, logical: KeyEvent?, mods: Mods) -> DesktopMenuEntry? {
+        if exported { return global.model.matching(physical: physical, logical: logical, mods: mods) }
+        return logical.flatMap { snapshot?.matching($0, on: .linux) }
     }
 
     @discardableResult

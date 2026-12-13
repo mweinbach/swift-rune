@@ -1,3 +1,5 @@
+import Foundation
+
 // Worker packets and the bounded one-shot result cache shared by browser
 // highlighters. Live, mutable sessions use their own isolated guest.
 enum HighlightsWorkerWire {
@@ -73,6 +75,7 @@ final class HighlightsWorker {
         var bytes: Int { source.utf8.count + tokens.capacity * MemoryLayout<HighlightSpan>.stride }
     }
 
+    private(set) var url = "highlights.wasm"
     private var nextID: UInt32 = 0
     private var activeID: UInt32?
     private var queue: [Job] = []
@@ -82,6 +85,17 @@ final class HighlightsWorker {
     private(set) var cacheBytes = 0
     var queuedCount: Int { queue.count }
     var count: Int { values.count }
+
+    /// Mirror the browser loader's trim and no-op checks. Otherwise a
+    /// duplicate URL could discard pending requests without replacing the guest.
+    func setURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.utf8.elementsEqual(url.utf8),
+              Int32(exactly: trimmed.utf8.count) != nil else { return false }
+        url = trimmed
+        reset()
+        return true
+    }
 
     func reset() {
         // Keep the monotone id across URL resets. Replies from the old

@@ -14,6 +14,30 @@ struct FallibleSpringTests {
         #expect(Spring.tryFromStiffnessDamping(stiffness: 200, damping: 10) == Spring.fromStiffnessDamping(stiffness: 200, damping: 10))
     }
 
+    @Test func validBounceSurvivesDurationChangesWithoutRounding() throws {
+        for bounce: Float in [-Float(1).nextDown, -0.9999, 0.9999, Float(1).nextDown] {
+            let spring = try #require(Spring.tryNew(duration: 0.5, bounce: bounce))
+            #expect(Spring(duration: 0.5, bounce: bounce) == spring)
+            #expect(spring.withDuration(0.75).bounce == bounce)
+            #expect(spring.scaledDuration(2).dampingRatio == spring.dampingRatio)
+            #expect(Spring.fromMotion(visualDuration: 0.5, bounce: bounce).bounce == bounce)
+        }
+        for ratio: Float in [1e-6, 1e6] {
+            #expect(Spring.tryFromResponse(0.5, dampingFraction: ratio)
+                    == Spring.fromResponse(0.5, dampingFraction: ratio))
+        }
+    }
+
+    @Test func nonthrowingInitializerStillClampsOutOfRangeValues() {
+        for value: Float in [1, 5, .infinity] {
+            #expect(Spring(duration: 0.5, bounce: value).bounce == 0.999)
+            #expect(Spring(duration: 0.5, bounce: -value).bounce == -0.999)
+            #expect(Spring.tryNew(duration: 0.5, bounce: value) == nil)
+            #expect(Spring.tryNew(duration: 0.5, bounce: -value) == nil)
+        }
+        #expect(Spring(duration: -1).duration == 1e-6)
+    }
+
     @Test func rejectedValuesNeverProduceInvalidSprings() {
         for x: Float in [.nan, .infinity, -.infinity, -1, 0] {
             #expect(Spring.tryNew(duration: x) == nil)

@@ -909,6 +909,7 @@ public final class AndroidSurfaceHost<State> {
     // draw only fills the back buffer and must wait for EGL's confirmation.
     func stepFrame(
         width: Int32, height: Int32, density: Float, isDark: Bool, awaitingSwap: Bool,
+        admission: AndroidFrameAdmission? = nil,
         draw: ((Runtime<State>, Double) throws -> Void)?
     ) throws -> AndroidFrameDisposition {
         guard !isDisposed, isSurfaceReady, isVisible, width > 0, height > 0 else {
@@ -932,8 +933,10 @@ public final class AndroidSurfaceHost<State> {
             } else {
                 _ = runtime.frame(at: time)
             }
-            presentedFrameCount &+= 1
-            if !awaitingSwap { runtime.finishEmbeddedColdTrim() }
+            if admission?.skipped != true {
+                presentedFrameCount &+= 1
+                if !awaitingSwap { runtime.finishEmbeddedColdTrim() }
+            }
         }
 
         if lifecycle.step(runtime, close: requests.window == .close,
@@ -942,7 +945,7 @@ public final class AndroidSurfaceHost<State> {
             return .closeRequested
         }
         if !lifecycle.hiddenForCleanup,
-           runtime.isAnimating || compositor?.isAnimating == true || runtime.hasPendingCommit || runtime.poll != nil {
+           runtime.embeddedFrameNeedsTick || compositor?.isAnimating == true || runtime.poll != nil {
             return .continueAnimating
         }
         let next = config.timeScale > 0
@@ -1201,8 +1204,14 @@ private final class AndroidSurfaceSession {
         })
         var renderer: PortableGLRenderer?
         var pendingTrim: AndroidTrimMemoryAction?
+        let admission = semantics?.admission ?? AndroidFrameAdmission()
+        let suspendWork = {
+            if let semantics { semantics.suspendWork() }
+            else { admission.reset() }
+        }
         var trimAfterSwap = false
         frameSwapped = {
+            admission.swapped()
             guard trimAfterSwap else { return }
             trimAfterSwap = false
             host.runtime.finishEmbeddedColdTrim {
@@ -1230,7 +1239,7 @@ private final class AndroidSurfaceSession {
         }
         host.onReleaseGPU = { contextCurrent in
             pendingTrim = nil
-            semantics?.suspendWork()
+            suspendWork()
             if contextCurrent { renderer?.close() } else { renderer?.abandon() }
             renderer = nil
         }
@@ -1250,12 +1259,15 @@ private final class AndroidSurfaceSession {
         }
         releaseGPU = { contextCurrent in
             trimAfterSwap = false
-            semantics?.suspendWork()
+            suspendWork()
             host.onReleaseGPU?(contextCurrent)
             host.runtime.setRenderTier(nil)
             host.runtime.resetShaderStatuses()
         }
         surfaceChanged = { width, height in
+            if width != host.pixelWidth || height != host.pixelHeight {
+                admission.performance.workloadSpike(at: ProcessInfo.processInfo.systemUptime)
+            }
             if let renderer { host.runtime.installGpuTier(renderer.adapter) }
             host.surfaceChanged(width: width, height: height)
         }
@@ -1276,8 +1288,13 @@ private final class AndroidSurfaceSession {
             host.setSafeAreaInsets(SIMD4(top, right, bottom, left))
         }
         motion = { event in
-            if event.action == .down { semantics?.startWork(at: ProcessInfo.processInfo.systemUptime) }
+            let now = ProcessInfo.processInfo.systemUptime
+            let active = host.runtime.touchGestureActive
+            if event.action == .down || event.action == .scroll { admission.performance.gestureWake(at: now) }
             host.dispatchMotion(event)
+            if !active, event.pointerKind == .touch, host.runtime.touchGestureActive {
+                admission.performance.gestureStart(at: now)
+            }
         }
         key = { event in
             host.dispatchKey(event) { accent, char in
@@ -1285,7 +1302,7 @@ private final class AndroidSurfaceSession {
             }
         }
         suspendInput = {
-            semantics?.suspendWork()
+            suspendWork()
             host.suspendInput()
         }
         focus = { active in
@@ -1296,7 +1313,7 @@ private final class AndroidSurfaceSession {
         let media = AndroidMediaHost()
         visible = {
             media.visible($0)
-            if !$0 { semantics?.suspendWork() }
+            if !$0 { suspendWork() }
             semantics?.setSelectionExposure(visible: $0)
             host.setVisible($0)
         }
@@ -1313,7 +1330,8 @@ private final class AndroidSurfaceSession {
                     height: height,
                     density: scale,
                     isDark: dark,
-                    awaitingSwap: true
+                    awaitingSwap: true,
+                    admission: admission
                 ) { runtime, time in
                     if renderer == nil {
                         renderer = try PortableGLRenderer.forSurface(
@@ -1332,25 +1350,10 @@ private final class AndroidSurfaceSession {
                         throw PortableGLRenderer.RenderError("Rune GLES renderer is unavailable")
                     }
                     if runtime.renderTier() == nil { runtime.installGpuTier(renderer.adapter) }
-                    let updateStart = ProcessInfo.processInfo.systemUptime
-                    semantics?.startWork(at: updateStart)
-                    runtime.setCaptureHosted(true)
-                    renderer.setFrameWake(runtime.waker)
-                    let frame = renderer.frame(runtime, at: time)
-                    let updateMS = (ProcessInfo.processInfo.systemUptime - updateStart) * 1000
-                    let activity = frame.compositorActivity(app.compositorValue)
-                    try renderer.draw(
-                        frame,
-                        compositor: app.compositorValue,
-                        runtime: runtime,
-                        at: time,
-                        updateMilliseconds: updateMS,
-                        activity: activity
-                    )
-                    runtime.capturePresentedGL(frame, resolve: renderer.resolver)
-                    semantics?.reportWork(since: updateStart)
-                    runtime.recordPresentedDamage(activity.presentedDamage(renderer.presentedDamageRects()))
-                    trimAfterSwap = runtime.companions.coldTrim
+                    try admission.render(on: renderer, runtime: runtime, compositor: app.compositorValue, at: time) {
+                        semantics?.displayHz ?? 0
+                    }
+                    trimAfterSwap = !admission.skipped && runtime.companions.coldTrim
                     let haptics = runtime.takeHaptics()
                     if let semantics { semantics.playHaptics(haptics) }
                     else { AndroidHaptics.flushDrawn(haptics) }

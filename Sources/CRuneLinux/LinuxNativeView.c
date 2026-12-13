@@ -23,6 +23,7 @@ struct RuneLinuxView {
     xcb_window_t clip, inner;
     uint32_t width, height;
     struct wl_surface *surface;
+    uint64_t display_generation;
     struct wl_subsurface *role;
 };
 
@@ -332,6 +333,7 @@ bool rune_linux_view_enter(RuneLinuxView *view, bool backwards, bool occupied) {
 // SDL remains the owner of the display and the parent surface.
 static struct {
     struct wl_display *display;
+    uint64_t generation;
     struct wl_compositor *compositor;
     struct wl_subcompositor *subcompositor;
 } wayland;
@@ -354,9 +356,17 @@ static void removed(void *user, struct wl_registry *registry, uint32_t name) {
     (void)user; (void)registry; (void)name;
 }
 
+static bool live_view(const RuneLinuxView *view) {
+    return rune_linux_wayland_display_matches(view->parent.display, view->display_generation);
+}
+
 static bool wayland_start(struct wl_display *display) {
     if (!display || wl_display_get_error(display)) return false;
+    if (wayland.display && !rune_linux_wayland_display_matches(wayland.display, wayland.generation))
+        memset(&wayland, 0, sizeof wayland);
     if (wayland.display) return wayland.display == display;
+    uint64_t generation = rune_linux_wayland_bind_display(display);
+    if (!generation) return false;
     struct wl_event_queue *queue = wl_display_create_queue(display);
     if (!queue) return false;
     struct wl_display *wrapper = wl_proxy_create_wrapper(display);
@@ -372,6 +382,7 @@ static bool wayland_start(struct wl_display *display) {
     wl_event_queue_destroy(queue);
     if (ok) {
         wayland.display = display;
+        wayland.generation = generation;
         return true;
     }
     if (wayland.compositor) wl_compositor_destroy(wayland.compositor);
@@ -394,8 +405,10 @@ static bool wayland_input(RuneLinuxView *view, bool hit) {
 }
 
 static void close_wayland(RuneLinuxView *view) {
-    if (view->role) wl_subsurface_destroy(view->role);
-    if (view->surface) wl_surface_destroy(view->surface);
+    if (live_view(view)) {
+        if (view->role) wl_subsurface_destroy(view->role);
+        if (view->surface) wl_surface_destroy(view->surface);
+    }
     view->role = NULL;
     view->surface = NULL;
     view->alive = false;
@@ -408,6 +421,7 @@ RuneLinuxView *rune_linux_view_create(const RuneLinuxNativeHandles *parent, uint
     view->parent = *parent;
     if (parent->surface) {
         if (!wayland_start(parent->display)) goto fail;
+        view->display_generation = wayland.generation;
         view->surface = wl_compositor_create_surface(wayland.compositor);
         if (!view->surface) goto fail;
         static const struct wl_surface_listener listener = {.enter = surface_output, .leave = surface_output};
@@ -430,7 +444,7 @@ fail:
 
 bool rune_linux_view_handles(RuneLinuxView *view, RuneLinuxNativeHandles *out) {
     if (!view || !view->alive || !out) return false;
-    if (view->surface && wl_display_get_error(wayland.display)) return false;
+    if (view->surface && (!live_view(view) || wl_display_get_error(wayland.display))) return false;
     if (view->inner && xcb_connection_has_error(xviews.conn)) return false;
     *out = view->parent;
     out->xid = view->inner;
@@ -458,6 +472,7 @@ bool rune_linux_view_apply(RuneLinuxView *view, RuneLinuxViewRect clip, RuneLinu
         inner.width <= 0 || inner.height <= 0) return false;
     if (!view->mapped) changes = RuneViewAllChanges;
     if (view->surface) {
+        if (!live_view(view)) return false;
         if (!view->role) {
             view->role = wl_subcompositor_get_subsurface(wayland.subcompositor, view->surface, view->parent.surface);
             if (!view->role) return false;
@@ -525,7 +540,8 @@ void rune_linux_view_stack(RuneLinuxView *const *order, int count) {
 
 void rune_linux_view_commit(const RuneLinuxNativeHandles *parent) {
     if (!parent) return;
-    if (parent->surface && parent->display == wayland.display) {
+    if (parent->surface && parent->display == wayland.display &&
+        rune_linux_wayland_display_matches(wayland.display, wayland.generation)) {
         wl_surface_commit(parent->surface);
         wl_display_flush(wayland.display);
     } else if (xviews.conn) xcb_flush(xviews.conn);
@@ -534,6 +550,7 @@ void rune_linux_view_commit(const RuneLinuxNativeHandles *parent) {
 void rune_linux_view_hide(RuneLinuxView *view) {
     if (!view || !view->alive || !view->mapped) return;
     if (view->surface) {
+        if (!live_view(view)) { close_wayland(view); return; }
         if (view->role) wl_subsurface_destroy(view->role);
         view->role = NULL;
         if (view->hit) wayland_input(view, false);
@@ -568,9 +585,11 @@ void rune_linux_views_display_closing(void) {
     // be destroyed against a display that SDL has already disconnected.
     for (RuneLinuxView *view = views; view; view = view->next)
         if (view->surface) close_wayland(view);
-    if (wayland.subcompositor) wl_subcompositor_destroy(wayland.subcompositor);
-    if (wayland.compositor) wl_compositor_destroy(wayland.compositor);
-    if (wayland.display) wl_display_flush(wayland.display);
+    if (rune_linux_wayland_display_matches(wayland.display, wayland.generation)) {
+        if (wayland.subcompositor) wl_subcompositor_destroy(wayland.subcompositor);
+        if (wayland.compositor) wl_compositor_destroy(wayland.compositor);
+        wl_display_flush(wayland.display);
+    }
     memset(&wayland, 0, sizeof wayland);
 }
 #endif

@@ -115,7 +115,7 @@ export class RuneInstanceUploads {
                     if (promote) this.promoter.write(instances, incoming, start, end, upload);
                     else upload(start, end, instances, start);
                 };
-                wideWrites(dirty, previous.runs, next.runs, count, wide);
+                wideWrites(dirty, previous.runs, next.runs, count, wide, true);
                 this.compact = next;
                 this.spare = previous;
             } else if (this.unchangedSince === null) {

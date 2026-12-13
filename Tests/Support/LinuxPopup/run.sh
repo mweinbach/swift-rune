@@ -20,7 +20,7 @@ l=Sources/CRuneLinux
 "${CC:-cc}" -std=gnu11 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=eglSwapBuffers \
     -I"$l/include" -I"$l" -ISources/CRuneGPUSelection/include -ISources/CRuneNotify/include \
     $(pkg-config --cflags sdl2 gtk+-3.0 wayland-client wayland-egl wayland-server egl xkbcommon) \
-    Tests/Support/LinuxPopup/WaylandWire.c "$l"/{LinuxPopup,LinuxPopupWaylandInput,LinuxPopupX11,WaylandSerial}.c \
+    Tests/Support/LinuxPopup/WaylandWire.c "$l"/{LinuxPopup,LinuxPopupWaylandInput,LinuxPopupX11,WaylandSerial,WaylandDisplay}.c \
     $(pkg-config --libs glib-2.0 sdl2 x11 xext egl xkbcommon wayland-client wayland-egl wayland-server) \
     -lm -pthread -o "$out/wire"
 "$out/wire"

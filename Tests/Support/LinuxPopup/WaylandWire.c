@@ -362,6 +362,7 @@ static void finish(void) {
     }
     rune_linux_popups_disconnect(group);
     wl_display_roundtrip(parent_window.info.wl.display);
+    rune_linux_wayland_mark_display_dead(parent_window.info.wl.display);
     wl_display_disconnect(parent_window.info.wl.display);
     wl_display_terminate(remote.server);
     assert(!pthread_join(server_thread, NULL));

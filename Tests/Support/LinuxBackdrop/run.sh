@@ -5,6 +5,6 @@ root="$(cd "$here/../../.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -ffunction-sections -Wl,--gc-sections \
-    -I "$root/Sources/CRuneLinux/include" "$here/Probe.c" -o "$tmp/probe" \
+    -I "$root/Sources/CRuneLinux/include" -pthread "$here/Probe.c" "$root/Sources/CRuneLinux/WaylandDisplay.c" -o "$tmp/probe" \
     $(pkg-config --cflags --libs sdl2 wayland-client wayland-server)
 "$tmp/probe"

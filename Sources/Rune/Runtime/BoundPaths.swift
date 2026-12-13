@@ -29,6 +29,12 @@ extension Runtime {
     /// virtual rows. Portal roots enter this walk after their relocation.
     /// Keep the authored tree unchanged for future commits and memo hits.
     internal func bindAuthoredPaths(_ root: inout El<State>, path: String) {
+        _ = bindAuthoredPaths(&root, path: path, rejectInsertedWindows: false)
+    }
+
+    internal func bindAuthoredPaths(
+        _ root: inout El<State>, path: String, rejectInsertedWindows: Bool
+    ) -> Bool {
         typealias Frame = (element: El<State>, path: String, next: Int, keys: [String: Int])
         var stack: [Frame] = []
         var cursor: Frame = (root, path, 0, [:])
@@ -38,6 +44,11 @@ extension Runtime {
                 onBind(cursor.path, &bind)
                 bind.mergeInto(&cursor.element.handlers)
                 if !bind.children.isEmpty {
+                    // A retained splice can only plan windows from its authored
+                    // child. Rebuild when binding adds an unplanned container.
+                    if rejectInsertedWindows && bind.children.contains(where: { treeContainsVirtual($0) }) {
+                        return false
+                    }
                     cursor.element.children.append(contentsOf: bind.children)
                 }
                 cursor.element.handlers.onPathBind = nil
@@ -61,5 +72,6 @@ extension Runtime {
             cursor = parent
         }
         root = cursor.element
+        return true
     }
 }

@@ -47,6 +47,9 @@ public func runeLexerProbe(_ operation: Int32) -> Int32 {
         }
         if pending { return 0 }
         guard lex.heapBytes == 0 else { return -14 }
+        setWebHighlightsURL("  highlights.wasm\n")
+        setWebHighlightsURL("\t")
+        guard !lex.highlightChecked(highlightedRust, language: .rust).provisional else { return -15 }
         session.flush()
         guard session.phase == .ready, session.stamp.lexerDigest == HighlightSession.lexerDigest,
               session.revision == 1 else { return -5 }

@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include "WaylandSync.h"
+#include "RuneLinuxWayland.h"
 
 static struct wl_display *connect_pair(int *peer) {
     int sockets[2];
@@ -94,7 +95,39 @@ static void silent_then_late(void) {
     wl_display_disconnect(display);
 }
 
+static void display_generations(void) {
+    assert(!rune_linux_wayland_mark_display_live(NULL));
+    assert(!rune_linux_wayland_bind_display(NULL));
+    assert(!rune_linux_wayland_display_matches(NULL, 0));
+    rune_linux_wayland_mark_display_dead(NULL);
+    int a, b;
+    struct wl_display *first = connect_pair(&a);
+    struct wl_display *second = connect_pair(&b);
+    uint64_t old = rune_linux_wayland_mark_display_live(first);
+    uint64_t other = rune_linux_wayland_bind_display(second);
+    assert(old && other && old != other);
+    assert(old == rune_linux_wayland_bind_display(first));
+    assert(rune_linux_wayland_display_matches(first, old));
+    assert(!rune_linux_wayland_display_matches(first, other));
+    rune_linux_wayland_mark_display_dead(first);
+    rune_linux_wayland_mark_display_dead(first);
+    assert(!rune_linux_wayland_display_alive(first));
+    assert(rune_linux_wayland_display_matches(second, other));
+    // Model a new owner receiving the same address from the allocator.
+    uint64_t fresh = rune_linux_wayland_mark_display_live(first);
+    assert(fresh && old != fresh);
+    assert(!rune_linux_wayland_display_matches(first, old));
+    assert(rune_linux_wayland_display_matches(first, fresh));
+    rune_linux_wayland_mark_display_dead(first);
+    rune_linux_wayland_mark_display_dead(second);
+    wl_display_disconnect(first);
+    wl_display_disconnect(second);
+    close(a);
+    close(b);
+}
+
 int main(void) {
+    display_generations();
     signal(SIGPIPE, SIG_IGN);
     assert(RuneWaylandSyncTimeoutMs == 250);
     assert(rune_wayland_sync_display(NULL, 250) == RuneSyncNotWayland);

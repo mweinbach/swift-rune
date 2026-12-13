@@ -182,13 +182,7 @@ public enum Win32MenuBar {
 
     /// Standard menu bar ordering: File, Edit, app menus (first-seen order), Window, Help (`win32::top_rank`).
     public static func topRank(_ name: String) -> UInt8 {
-        switch name {
-        case "File": 1
-        case "Edit": 2
-        case "Window": 4
-        case "Help": 5
-        default: 3
-        }
+        NativeMenuPlan.topRank(name)
     }
 
     /// Plans a Win32 menu bar from `items`, turning each distinct `.named` group into a top-level
@@ -198,16 +192,7 @@ public enum Win32MenuBar {
         _ items: [NativeMenuItem<State>],
         labelMenu: (String) -> String
     ) -> Win32MenuBarPlan {
-        var groups: [(name: String, items: [NativeMenuItem<State>])] = []
-        for item in items {
-            guard case .named(let name) = item.location else { continue }
-            if let index = groups.firstIndex(where: { $0.name == name }) {
-                groups[index].items.append(item)
-            } else {
-                let position = groups.firstIndex { topRank($0.name) > topRank(name) } ?? groups.count
-                groups.insert((name, [item]), at: position)
-            }
-        }
+        let groups = NativeMenuPlan.groups(items)
         var plan = Win32MenuBarPlan()
         for group in groups {
             let entries = planEntries(group.items, ancestorsEnabled: true,
@@ -269,14 +254,8 @@ public enum Win32MenuBar {
         logical: KeyEvent?,
         mods: Mods
     ) -> Bool {
-        if let logical, accelerator.chord.matches(logical, on: .windows) { return true }
-        guard let shortcut = accelerator.shortcut else { return false }
-        let isAlphanumeric = shortcut.keyName.count == 1
-            && shortcut.keyName.unicodeScalars.allSatisfy { $0.isASCII && ($0.properties.isAlphabetic || ("0"..."9").contains($0)) }
-        if isAlphanumeric && logical != nil { return false }
-        guard let physical,
-              let pressed = try? ParsedShortcut.fromPhysicalKey(physical, mods: mods, platform: .windows) else { return false }
-        return pressed == shortcut
+        NativeMenuPlan.matches(chord: accelerator.chord, shortcut: accelerator.shortcut, platform: .windows,
+                               physical: physical, logical: logical, mods: mods)
     }
 
     /// The first enabled accelerator matching the key press (`win32::find_accelerator`).

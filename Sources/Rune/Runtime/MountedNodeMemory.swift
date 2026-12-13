@@ -42,7 +42,7 @@ private struct MountedNodeMemory {
             var footprint = MemoFootprint()
             footprint.charge(element.pointee, includeCold: includeCold)
             bytes += footprint.own + footprint.handlerBytes
-            if includeCold, let data = element.pointee._cold, data.memoInspection == nil {
+            if includeCold, let data = element.pointee._cold {
                 handlers.include(data)
             }
         }
