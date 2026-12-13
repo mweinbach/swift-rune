@@ -967,7 +967,6 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
         wasm.rune_web_math_enable?.();
         if (wasm.__main_void() !== 0) throw new Error('Rune application failed to start');
         externalSurfaces?.drain();
-        if (backend !== 'cpu' && wasm.rune_web_scene_result) wasm.rune_web_enable_gpu_pose?.();
         wasm.rune_web_enable_accessibility_patches?.();
         const count = wasm.rune_web_config?.();
         config = count ? JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), count))) : {};
@@ -992,7 +991,9 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
     const terminalLoss = config.gpuLossPolicy === 'terminal';
     const fullWindow = wasm.rune_web_full_window?.();
     const embedded = Boolean(shared || (!page && !isFullWindow(config, fullWindow ?? layout.full)));
-    const startPolicy = webStart(config, fullWindow, globalThis.RUNE_CPU_FIRST);
+    const startPolicy = webStart(config, fullWindow ?? layout.full, globalThis.RUNE_CPU_FIRST);
+    if (implicitBackend && embedded && startPolicy === 'only') backend = 'cpu';
+    if (backend !== 'cpu' && wasm.rune_web_scene_result) wasm.rune_web_enable_gpu_pose?.();
     const nextRecoveryDelay = recoveryDelay();
     let recoveryTimer, lossHarnessTimer, surfaceRetry;
     let surfaceFailures = 0;
@@ -1165,13 +1166,21 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
             }),
             pollHidden: wasm.rune_web_poll_hidden && (() => {
                 const delay = wasm.rune_web_poll_hidden(now());
+                if (trimGPU()) force = true;
                 drainDecoders();
                 clipboard?.drain();
                 islands?.requestSync();
                 return delay;
             })
         });
-    const coverage = mountRuneCanvasCoverage(canvas, wasm, frames);
+    const coverage = mountRuneCanvasCoverage(canvas, wasm, frames, covered => {
+        if (!gpu?.releaseSurface || !wasm.rune_web_poll_hidden) return false;
+        if (covered) gpu.releaseSurface();
+        // Revealing an empty swap chain requires a complete new frame even
+        // when the app has no damage and the previous frame was at rest.
+        force = true;
+        return !covered;
+    });
     const gpuPage = islands?.services ?? {};
     const captures = mountRuneCaptures(wasm, canvas, () => frames.request(),
         {page: gpuPage, glSources: () => sources, surfaceTiming});
@@ -1709,6 +1718,10 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
             const height = layout.hasRequestedHeight && resizeTo !== canvas ? canvas.getBoundingClientRect().height : rect.height;
             size = [rect.width, height, dpr];
         }
+        if (!page && wasm.rune_web_poll_hidden) {
+            coverage.setSuspended(canvas.isConnected === false || size[0] <= 0 ||
+                (!config.fitContentHeight && size[1] <= 0));
+        }
         const insets = layout.viewport?.insets;
         if (size[0] <= 0 || size[1] <= 0 || (insets === lastInsets && size.every((n, i) => lastSize?.[i] === n))) return;
         lastSize = size;
@@ -1803,6 +1816,10 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
         // GPU submission before switching the display.
         const drawingGPU = handover ? null : gpu;
         updateSize(false);
+        if (drawingGPU?.ensureSurface) {
+            if (wasm.rune_web_poll_hidden && coverage.surfaceCovered) return;
+            if (drawingGPU.ensureSurface()) force = true;
+        }
         if (firstFit) {
             firstFit = false;
             applyWindowHeight();
@@ -2573,6 +2590,8 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
             }
             frames.pause();
             gpu = renderer;
+            // Visibility can change while the shared device or fonts load.
+            if (wasm.rune_web_poll_hidden && coverage.surfaceCovered) renderer.releaseSurface?.();
             renderer.onElementShaderSettled = (key, status) => {
                 if (disposed || gpu !== renderer) return;
                 if (key && status) {
@@ -2707,7 +2726,13 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
             const createDemo = wasm.rune_demo_frame && (await import('./rune-webgpu-demo.mjs')).createDemo;
             if (disposed) return;
             wasm.rune_demo_frame?.(0);
+            if (wasm.rune_web_poll_hidden && !page && resizeTo) {
+                const box = resizeTo.getBoundingClientRect();
+                coverage.setSuspended(canvas.isConnected === false || box.width <= 0 ||
+                    (!config.fitContentHeight && box.height <= 0));
+            }
             const create = () => RuneWebGPU.create(canvas, {
+                surfaceCovered: () => Boolean(wasm.rune_web_poll_hidden && coverage.surfaceCovered),
                 createDemo, drawGPUEffect, surfaceTiming, onLost, transparent, terminalLoss, page: gpuPage,
                 powerPreference: config.gpuPowerPreference,
                 deviceLimits: wasm.rune_web_gpu_limits && (limits => {
@@ -2773,9 +2798,10 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
             });
         }
         let ready;
-        // Explicit backend selection is deterministic. Older reactors and inline/document apps
-        // keep their GPU-first presentation; full-window apps can keep painting through startup.
-        cpuFirst = Boolean(!terminalLoss && implicitBackend && wasm.rune_web_frame && startPolicy !== 'off');
+        // Inline CPU-only canvases draw in place. Only full windows can
+        // temporarily use a second canvas during GPU handover.
+        cpuFirst = Boolean(backend !== 'cpu' && !embedded && !terminalLoss && implicitBackend &&
+            wasm.rune_web_frame && startPolicy !== 'off');
         if (cpuFirst) {
             ready = Promise.resolve(fontsReady).then(() => {
                 if (disposed) return;

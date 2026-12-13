@@ -69,7 +69,8 @@ extension WebAppHost {
         config.webAutomation = self.config.webAutomation
         let host = WebAppHost(runtime: other, compositor: nil, config: config, requestedSize: size,
             followsSystemAppearance: followsSystemAppearance, forceReducedMotion: forceReducedMotion,
-            mediaKeys: mediaKeysEnabled, onFrameDrawn: island.onFrameDrawnHandler)
+            cpuFirst: cpuFirst, gpuLossPolicy: gpuLossPolicy, mediaKeys: mediaKeysEnabled,
+            onFrameDrawn: island.onFrameDrawnHandler)
         host.setKeepAwake(keepAwake.wanted)
         host.keepAwakeSource = { [other] in other.takeWindowKeepAwake() }
         host.canvasReady = island.onReadyHandler

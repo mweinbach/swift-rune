@@ -20,16 +20,25 @@ export function wakeRuneBrowser(memory, delay = 0) {
 
 // Visibility belongs to the document, but intersection belongs to each
 // canvas. An observer can deliver queued records even after disconnection.
-export function mountRuneCanvasCoverage(canvas, wasm, frames) {
+export function mountRuneCanvasCoverage(canvas, wasm, frames, surfaceChanged) {
     const doc = canvas.ownerDocument;
-    let hidden = !!doc.hidden, offscreen = false, surfaceBlocked = false;
-    let closed = false, covered = hidden;
+    let hidden = !!doc.hidden, offscreen = false, suspended = false, surfaceBlocked = false;
+    let closed = false, covered = hidden, surfaceCovered = hidden;
     function sync() {
-        const next = hidden || offscreen || surfaceBlocked;
-        if (closed || covered === next) return;
+        if (closed) return;
+        // A transient swap-chain failure blocks frame submission but is not
+        // an instruction to free the context during acquisition retries.
+        const nextSurface = hidden || offscreen || suspended;
+        let repaint = false;
+        if (nextSurface !== surfaceCovered) {
+            surfaceCovered = nextSurface;
+            repaint = surfaceChanged?.(surfaceCovered) ?? false;
+        }
+        const next = surfaceCovered || surfaceBlocked;
+        if (covered === next) return;
         covered = next;
         const dirty = wasm.rune_web_occluded?.(covered ? 1 : 0);
-        frames.setCovered(covered, dirty !== 0);
+        frames.setCovered(covered, repaint || dirty !== 0);
     }
     if (covered) wasm.rune_web_occluded?.(1);
     let observer;
@@ -45,6 +54,8 @@ export function mountRuneCanvasCoverage(canvas, wasm, frames) {
         observer.observe(canvas);
     }
     return {
+        get surfaceCovered() { return surfaceCovered; },
+        setSuspended(value) { suspended = !!value; sync(); },
         setHidden(value) { hidden = !!value; sync(); },
         setSurfaceBlocked(value) { surfaceBlocked = !!value; sync(); },
         dispose() { closed = true; observer?.disconnect(); }

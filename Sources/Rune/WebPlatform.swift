@@ -856,16 +856,18 @@ public final class WebAppHost<State> {
         config.webDocument || (config.canvasId != nil && (!config.fullViewport || config.fitContentHeight))
     }
 
-    private var canvasRaf: WebRafState = .idle
+    var canvasRaf: WebRafState = .idle
 
     /// Page visibility and intersection are independent. A canvas outside
     /// the viewport still shares a live document with its visible siblings.
     func setCanvasOccluded(_ covered: Bool) -> Bool {
-        let pending = browserPacing.cap.deferred || browserPacing.requested
+        let wasCovered = canvasRaf.isOccluded
         let redraw = WebMath.stepWebRaf(&canvasRaf, event: .occluded(covered)) == .needsRedraw
         if covered {
-            browserPacing.clear()
-            if pending { WebMath.stepWebRaf(&canvasRaf, event: .coveredDirty) }
+            if !wasCovered { browserPacing.initialCoveredPoll = true }
+            enterCoveredCanvas(at: runtime.currentTime)
+        } else if isWindowVisible {
+            browserPacing.reveal()
         }
         return redraw
     }
@@ -878,23 +880,34 @@ public final class WebAppHost<State> {
             drainTerminalGpuWake(at: now)
             return .infinity
         }
+        let appPending = appWakeGate.isPending
+        let timerDue = runtime.pollWakeDeadline().map { $0 <= now } ?? false
         appWakeGate.clear()
-        if !canvasParentOwned { _ = MainQueueDispatcher.shared.drain() }
+        let drained = canvasParentOwned ? 0 : MainQueueDispatcher.shared.drain()
         let work = takeWebAppUpdates(at: now)
         if work?.quit == true || work?.relaunch == true || work?.window == .close {
             runtime.quitRequested = true
             return .infinity
         }
         let shared = runtime.syncSharedStateRevision()
-        let changed = runtime.coveredWake(at: now)
-        let childDelay = inCanvas?.pollCoveredCanvases(at: now) ?? .infinity
-        if shared || changed || runtime.hasPendingCommit || runtime.livePending || inCanvas?.wantsRedraw == true {
+        let woke = appPending || drained > 0 || shared || timerDue || work?.woken == true ||
+            work?.orderedUpdates.isEmpty == false
+        let changed = (browserPacing.initialCoveredPoll || woke) && runtime.coveredWake(at: now)
+        browserPacing.initialCoveredPoll = false
+        let children = inCanvas?.pollCoveredCanvases(at: now)
+        browserPacing.coveredWork = woke || children?.work == true
+        let trimmed = !canvasParentOwned &&
+            browserPacing.coveredTrimDue(at: now, work: browserPacing.coveredWork) &&
+            applyBrowserRest(.trimUnused, at: now)
+        if shared || changed || trimmed || runtime.hasPendingCommit || runtime.livePending || inCanvas?.wantsRedraw == true {
             WebMath.stepWebRaf(&canvasRaf, event: .coveredDirty)
         }
         let pending = appWakeGate.isPending || (!canvasParentOwned && MainQueueDispatcher.shared.pendingCount > 0)
+        let deadline = min(runtime.pollWakeDeadline() ?? .infinity, browserPacing.coveredTrimDeadline ?? .infinity)
         let action = WebMath.planCanvasWake(canvasRaf, hidden: !isWindowVisible, suspended: true,
-                                            deadline: pending ? now : runtime.pollWakeDeadline(),
+                                            deadline: pending ? now : (deadline.isFinite ? deadline : nil),
                                             elapsed: now, polledAt: now)
+        let childDelay = children?.delay ?? .infinity
         guard case let .waitUntil(target) = action else { return childDelay }
         return min(childDelay, max(0, target - now))
     }
@@ -903,8 +916,11 @@ public final class WebAppHost<State> {
     @discardableResult
     public func handleVisibility(visible: Bool, focused: Bool, at now: Double) -> WebVisibilityAction {
         browserPacing.cap.setFocused(focused)
-        if !visible { browserPacing.clear() }
-        else if !isWindowVisible {
+        if !visible {
+            if isWindowVisible { browserPacing.initialCoveredPoll = true }
+            enterCoveredCanvas(at: now)
+        } else if !isWindowVisible {
+            if !canvasRaf.isOccluded { browserPacing.reveal() }
             browserPacing.cap.resetTiming()
             browserPacing.cap.armUrgent()
         }

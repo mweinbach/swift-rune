@@ -6,12 +6,15 @@ export function isFullWindow(config, fullWindow) {
 }
 
 export function webStart(config, fullWindow, override) {
-    if (!isFullWindow(config, fullWindow) || config.gpuLossPolicy === 'terminal') return 'off';
+    if (config.webDocument || config.gpuLossPolicy === 'terminal') return 'off';
     if (typeof override === 'string') override = override.trim().toLowerCase();
-    if (override === 'gpu' || override === 'prefer-gpu') return 'gpu';
-    if (override === '0' || override === 'off') return 'off';
-    if (override === 'only' || override === 'auto') return override;
-    return ['off', 'only', 'gpu'].includes(config.cpuFirst) ? config.cpuFirst : 'auto';
+    let mode = ['off', 'only', 'gpu'].includes(config.cpuFirst) ? config.cpuFirst : 'auto';
+    if (override === 'gpu' || override === 'prefer-gpu') mode = 'gpu';
+    if (override === '0' || override === 'off') mode = 'off';
+    if (override === 'only' || override === 'auto') mode = override;
+    // An embedded canvas can own a permanent 2D context, but cannot add
+    // a temporary full-window surface over its host document.
+    return mode === 'only' || isFullWindow(config, fullWindow) ? mode : 'off';
 }
 
 // Match the native WebGpuRecovery loss budget. An unsuccessful acquisition

@@ -73,12 +73,16 @@ struct WebRafWakeTests {
             #expect(hiddenTimes == [1])
             let next = session.pollHidden(1.25)
             #expect(hiddenTimes == [1, 1.25])
-            #expect(next == .infinity)
+            // The second wake shares the sweep armed by the initial hidden poll.
+            #expect(next == WindowRestMachine.sustainedTrimAfter - 0.25)
+            #expect(session.pollHidden(1.25 + next) == .infinity)
+            #expect(hiddenTimes == [1, 1.25])
             #expect(host.runtime.viewCommitCount == before)
-            _ = session.send(Data(#"{"kind":"visibility","visible":true,"focused":true}"#.utf8), at: 2)
+            let reveal = 2 + next
+            _ = session.send(Data(#"{"kind":"visibility","visible":true,"focused":true}"#.utf8), at: reveal)
             #expect(host.runtime.liveVisible)
-            #expect(session.nextDelay(at: 2) == 0)
-            _ = try #require(try session.renderFrame(at: 2))
+            #expect(session.nextDelay(at: reveal) == 0)
+            _ = try #require(try session.renderFrame(at: reveal))
             if gpu { session.finishGPU(true) }
         }
     }
@@ -139,5 +143,38 @@ extension WebRafWakeTests {
         #expect(views.count == before + 1)
         #expect(!session.noteOccluded(true))
         #expect(!session.noteOccluded(false))
+    }
+}
+
+extension WebRafWakeTests {
+    @Test func coveredWakeBurstsTrimWithoutDrawingAndReleaseOnce() throws {
+        var views = 0
+        let app = App(size: Vec2(120, 80), state: [String]()) { _, _ in
+            views += 1
+            return el().sizeFull()
+        }
+        .onRest { events, _ in events.append("rest"); return false }
+        .onActiveTrim { events, _ in events.append("trim"); return false }
+        let host = WebAppHost(app: app)
+        let session = WebBrowserSession(host)
+        defer { session.closeCanvas() }
+        _ = try session.renderFrame(at: 0, force: true)
+        let baseline = views
+        _ = session.pacing.takeTrim()
+        _ = session.noteOccluded(true)
+        _ = session.pollHidden(0)
+        #expect(host.runtime.state == ["rest"])
+        #expect(session.pacing.takeTrim() == .all)
+        _ = session.noteOccluded(true)
+        _ = session.pollHidden(0)
+        #expect(host.runtime.state == ["rest"])
+        #expect(session.pacing.takeTrim() == .none)
+        for second in stride(from: 0, through: 95, by: 5) {
+            app.handle().update { _, _ in }
+            _ = session.pollHidden(Double(second))
+        }
+        #expect(host.runtime.state == ["rest", "trim", "trim", "trim"])
+        #expect(session.pacing.takeTrim() == .active)
+        #expect(views == baseline)
     }
 }

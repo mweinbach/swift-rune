@@ -15,7 +15,7 @@ public enum WebStart: String, Sendable, Equatable, Hashable, Codable {
     public var isCpuFirst: Bool { self == .cpuFirst || self == .cpuFirstGpu }
     /// Stay permanently on `CpuCanvas` (`CpuFirst::Only`).
     case cpuOnly
-    /// Start directly on GPU without CPU fallback (`CpuFirst::Off`, inline `canvas_id`, `web_document`, or `GpuLossPolicy::Terminal`).
+    /// Start directly on GPU without CPU fallback (`CpuFirst::Off`, automatic inline canvases, `web_document`, or `GpuLossPolicy::Terminal`).
     case gpuFirst
 
     /// Resolves `WebStart` from `CpuFirst`, embedding mode, document mode, and `GpuLossPolicy`.
@@ -25,7 +25,7 @@ public enum WebStart: String, Sendable, Equatable, Hashable, Codable {
         document: Bool,
         gpuLossPolicy: GpuLossPolicy = .recover
     ) -> WebStart {
-        if embedded || document || gpuLossPolicy == .terminal {
+        if document || gpuLossPolicy == .terminal || (embedded && cpuFirst != .only) {
             return .gpuFirst
         }
         switch cpuFirst {

@@ -25,6 +25,25 @@ final class WebFramePacing {
     var quietOrigin: QuietOrigin?
     var trimCanvas: ((WindowRestMachine.Effect) -> Bool)?
     private var pendingTrim = WebCanvasTrim.none
+    private(set) var coveredTrimDeadline: Double?
+    var coveredWork = false
+    var initialCoveredPoll = false
+
+    /// Active covered work arms one maintenance wake. A timer firing only
+    /// for the trim consumes that wake without making the canvas periodic.
+    func coveredTrimDue(at now: Double, work: Bool) -> Bool {
+        let due = coveredTrimDeadline.map { now >= $0 } ?? false
+        if due || coveredTrimDeadline == nil {
+            coveredTrimDeadline = work ? now + WindowRestMachine.sustainedTrimAfter : nil
+        }
+        return due
+    }
+
+    func reveal() {
+        coveredTrimDeadline = nil
+        initialCoveredPoll = false
+        coveredWork = false
+    }
 
     func requestTrim(_ trim: WebCanvasTrim) {
         if trim.rawValue > pendingTrim.rawValue { pendingTrim = trim }
@@ -43,7 +62,6 @@ final class WebFramePacing {
         requested = false
         quietOrigin = nil
         cap.resetTiming()
-        rest.step(.unseen)
     }
 
     func delay(_ runtimeDelay: Double, at now: Double) -> Double {
@@ -79,24 +97,38 @@ extension WebAppHost {
     func stepBrowserRest(_ event: WindowRestMachine.Event, at now: Double) -> Bool {
         var needsFrame = false
         for effect in browserPacing.rest.step(event) {
-            let result = runtime.trimForWindowRest(effect, at: now)
-            browserPacing.requestTrim(WebCanvasTrim(effect))
-            let dropped = browserPacing.trimCanvas?(effect) == true
-            if dropped {
-                runtime.residentCacheTracker.clear()
-                runtime.markNeedsCommit()
-            }
-            if result.ranHook {
-                finishBrowserRequests()
-                runtime.schedulePendingWakes(from: now)
-            }
-            if dropped || runtime.isStale || runtime.hasPendingActions || runtime.hasPendingInput {
-                presentation.touch.markFull()
-                presentation.lastPresented = nil
-                needsFrame = true
-            }
+            if applyBrowserRest(effect, at: now) { needsFrame = true }
         }
         return needsFrame
+    }
+
+    @discardableResult
+    func applyBrowserRest(_ effect: WindowRestMachine.Effect, at now: Double) -> Bool {
+        let result = runtime.trimForWindowRest(effect, at: now)
+        browserPacing.requestTrim(WebCanvasTrim(effect))
+        let dropped = browserPacing.trimCanvas?(effect) == true
+        if dropped {
+            runtime.residentCacheTracker.clear()
+            runtime.markNeedsCommit()
+        }
+        if result.ranHook {
+            finishBrowserRequests()
+            runtime.schedulePendingWakes(from: now)
+        }
+        let changed = inCanvas?.trimChildren(effect, at: now) == true
+        if dropped || changed || runtime.isStale || runtime.hasPendingActions || runtime.hasPendingInput {
+            presentation.touch.markFull()
+            presentation.lastPresented = nil
+            return true
+        }
+        return false
+    }
+
+    func enterCoveredCanvas(at now: Double) {
+        let pending = browserPacing.cap.deferred || browserPacing.requested
+        browserPacing.clear()
+        let changed = stepBrowserRest(.unseen, at: now)
+        if pending || changed { WebMath.stepWebRaf(&canvasRaf, event: .coveredDirty) }
     }
 
     func finishBrowserColdTrim(framed: Bool) {

@@ -14,6 +14,7 @@ import RuneMotion
     func setContent(_ rect: MotionRect, scale: Float)
     func environment(dark: Bool, reducedMotion: Bool)
     func visibility(_ visible: Bool)
+    func trim(_ effect: WindowRestMachine.Effect, at now: Double) -> Bool
     func focus(_ focused: Bool)
     func leave()
     func cancel()
@@ -104,11 +105,18 @@ import RuneMotion
         runtime.reducedMotion = reducedMotion
     }
 
+    func trim(_ effect: WindowRestMachine.Effect, at now: Double) -> Bool {
+        if effect == .giveBackAll { return host.stepBrowserRest(.unseen, at: now) }
+        return host.applyBrowserRest(effect, at: now)
+    }
+
     func visibility(_ visible: Bool) {
         runtime.setLiveVisible(visible)
         if visible {
+            host.browserPacing.reveal()
             runtime.markNeedsCommit()
         } else {
+            host.enterCoveredCanvas(at: runtime.currentTime)
             host.clearTouchHandles()
             leave()
             cancel()

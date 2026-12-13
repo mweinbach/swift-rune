@@ -4,7 +4,7 @@ import { atlasStorage, forEachAtlasUpload } from './rune-web-packet.mjs';
 import { compactStride, compactStyleBlockBytes } from './rune-compact-glyphs.mjs';
 import { RuneInstanceUploads } from './rune-instance-uploads.mjs';
 import { RuneCycleScene } from './rune-web-cycles.mjs';
-import { acquireCanvasTexture, compilePipeline, gpuSummary, isSoftwareAdapter, scopedGPU } from './rune-webgpu-health.mjs';
+import { acquireCanvasTexture, SurfaceConfigurationError, compilePipeline, gpuSummary, isSoftwareAdapter, scopedGPU } from './rune-webgpu-health.mjs';
 import { acquirePageGPU } from './rune-webgpu-page.mjs';
 import { RuneWebGPUFrame } from './rune-webgpu-layers.mjs';
 
@@ -44,7 +44,7 @@ const presentShader = `
 
 export class RuneWebGPU {
     static async create(canvas, { createDemo, drawGPUEffect, surfaceTiming, onLost, page, powerPreference, deviceLimits, rejectSoftware = false, terminalLoss = false,
-                                  transparent = false, compactGlyphs = true, promoteUnitImages = true } = {}) {
+                                  transparent = false, compactGlyphs = true, promoteUnitImages = true, surfaceCovered } = {}) {
         const api = navigator.gpu;
         if (!api) throw Error('WebGPU is unavailable');
         const shared = await acquirePageGPU(api, page, {powerPreference, deviceLimits, rejectSoftware, terminal: terminalLoss});
@@ -71,7 +71,9 @@ export class RuneWebGPU {
             driver.configuration = {device, format: driver.format, viewFormats: [driver.srgbFormat],
                 usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
                 alphaMode: transparent ? 'premultiplied' : 'opaque'};
-            await shared.configure(() => scopedGPU(device, () => driver.context.configure(driver.configuration)));
+            await shared.configure(() => scopedGPU(device, () => {
+                if (!surfaceCovered?.()) driver.ensureSurface();
+            }));
             shared.watch(reason => {
                 driver.lostReason = reason;
                 onLost?.(driver, reason);
@@ -498,13 +500,32 @@ export class RuneWebGPU {
         }
     }
 
+    // Only the swap buffers belong to the canvas. Programs and the shared
+    // page device remain valid across tab visibility and intersection changes.
+    releaseSurface() {
+        if (!this.surfaceConfigured) return;
+        this.context.unconfigure();
+        this.surfaceConfigured = false;
+    }
+
+    ensureSurface() {
+        if (this.disposed || this.surfaceConfigured || this.lostReason) return false;
+        try {
+            this.context.configure(this.configuration);
+        } catch (error) {
+            throw new SurfaceConfigurationError(error);
+        }
+        this.surfaceConfigured = true;
+        return true;
+    }
+
     dispose() {
         if (this.disposed) return;
         this.disposed = true;
         this.instanceUploads = null;
         this.demo?.dispose();
         this.frameRenderer?.dispose();
-        this.context?.unconfigure();
+        this.releaseSurface();
         retireGPU(this.transparentRoot);
         retireGPU(this.cycleRoot);
         retireGPU(this.cycleClear);

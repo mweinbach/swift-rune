@@ -299,3 +299,30 @@ extension WebIslandPageTests {
         #expect(active == nil)
     }
 }
+
+extension WebIslandPageTests {
+    @Test func cpuOnlyIsAvailableToEmbeddedCanvasesButNotDocuments() {
+        #expect(WebStart.resolve(cpuFirst: .only, embedded: true, document: false) == .cpuOnly)
+        #expect(WebStart.resolve(cpuFirst: .only, embedded: true, document: true) == .gpuFirst)
+        #expect(WebStart.resolve(cpuFirst: .only, embedded: true, document: false, gpuLossPolicy: .terminal) == .gpuFirst)
+        for mode in [CpuFirst.auto, .off, .gpu] {
+            #expect(WebStart.resolve(cpuFirst: mode, embedded: true, document: false) == .gpuFirst)
+        }
+    }
+
+    @Test func inlineCanvasInheritsOwnerStartupPolicy() throws {
+        var app = App(title: "Root", size: Vec2(120, 80), state: 0) { _, _ in
+            el().sizeFull()
+        }.canvasId("root").cpuFirst(.only)
+        let handle = app.webIslandWith(WebIsland<Int>("counter") { _, _ in el().sizeFull() })
+        let primary = WebBrowserSession(WebAppHost(app: app))
+        let page = WebIslandPage(primary)
+        defer { page.dispose(); primary.closeCanvas() }
+        let slot = try #require(page.commands().first?.slot)
+        let child = try #require(page.session(slot))
+        page.didMount(slot)
+        #expect(handle.isMounted)
+        #expect(primary.config.cpuFirst == .only)
+        #expect(child.config.cpuFirst == .only)
+    }
+}

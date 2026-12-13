@@ -213,13 +213,21 @@ import RuneMotion
         for id in zOrder { slots[id]?.child?.visibility(visible) }
     }
 
-    func pollCoveredCanvases(at now: Double) -> Double {
-        var delay = Double.infinity
+    func trimChildren(_ effect: WindowRestMachine.Effect, at now: Double) -> Bool {
+        var changed = false
+        for id in zOrder where slots[id]?.child?.trim(effect, at: now) == true { changed = true }
+        if changed { dirty = true }
+        return changed
+    }
+
+    func pollCoveredCanvases(at now: Double) -> (delay: Double, work: Bool) {
+        var delay = Double.infinity, work = false
         for id in zOrder {
-            guard let child = slots[id]?.child else { continue }
-            delay = min(delay, child.session().pollHidden(now))
+            guard let session = slots[id]?.child?.session() else { continue }
+            delay = min(delay, session.pollHidden(now))
+            if session.pacing.coveredWork { work = true }
         }
-        return delay
+        return (delay, work)
     }
 
     func setHostFocused(_ active: Bool) {

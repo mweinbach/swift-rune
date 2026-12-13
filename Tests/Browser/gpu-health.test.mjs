@@ -38,7 +38,7 @@ test('surface acquisition retries one invalid state with the last accepted confi
         e => e instanceof SurfaceConfigurationError && e.cause === fatal && e.message === fatal.message);
 });
 
-test('CPU-first policy applies only to full windows and honors the app and JavaScript overrides', () => {
+test('CPU-only also works inline and honors both app and JavaScript overrides', () => {
     assert.equal(webStart({}, true), 'auto');
     assert.equal(webStart({cpuFirst:'gpu'}, true), 'gpu');
     assert.equal(webStart({cpuFirst:'auto'}, true, ' PREFER-GPU '), 'gpu');
@@ -48,12 +48,22 @@ test('CPU-first policy applies only to full windows and honors the app and JavaS
     assert.equal(webStart({cpuFirst:'off'}, true, 'auto'), 'auto');
     assert.equal(webStart({cpuFirst:'only'}, true, '0'), 'off');
     assert.equal(webStart({cpuFirst:'only'}, true, 'unknown'), 'only');
-    for (const config of [{canvasId:'inline'}, {webDocument:true}, {gpuLossPolicy:'terminal'},
-        {canvasId:'inline', fullViewport:true, fitContentHeight:true}]) {
+    for (const config of [{webDocument:true}, {gpuLossPolicy:'terminal'}]) {
         assert.equal(webStart(config, true, 'only'), 'off');
+        assert.equal(webStart({...config, cpuFirst:'only'}, false), 'off');
+    }
+    for (const config of [{canvasId:'inline'}, {canvasId:'inline', fullViewport:true, fitContentHeight:true}]) {
+        for (const full of [false, true]) {
+            assert.equal(webStart({...config, cpuFirst:'only'}, full), 'only');
+            assert.equal(webStart({...config, cpuFirst:'auto'}, full, ' ONLY '), 'only');
+            for (const mode of ['off', 'gpu', 'auto']) {
+                assert.equal(webStart({...config, cpuFirst:'only'}, full, mode), 'off');
+                assert.equal(webStart({...config, cpuFirst:mode}, full), 'off');
+            }
+        }
     }
     assert.equal(webStart({canvasId:'window', fullViewport:true}, true, 'only'), 'only');
-    assert.equal(webStart({}, false, 'only'), 'off');
+    assert.equal(webStart({}, false, 'only'), 'only');
 });
 
 test('WebGPU and WebGL identify the same software renderers', () => {
