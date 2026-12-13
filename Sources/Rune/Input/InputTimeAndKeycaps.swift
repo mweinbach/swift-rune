@@ -55,7 +55,7 @@ public enum InputTime {
         // Names and events specific to Swift's browser adapter.
         case "secureReplace", "insert", "keyup", "mods", "a11yPress", "a11yLink", "a11yCustom", "a11yValue",
              "pointerMotion", "text_drag_over", "text_drop", "pointerdown", "pointerup", "pointermove",
-             "pointercancel", "wheel": true
+             "pointercancel", "wheel", "gesture": true
         default: false
         }
     }
@@ -70,6 +70,7 @@ public enum InputTime {
         switch kind {
         case "key": PersonInput.key.arrived()
         case "wheel", "wheel_page": PersonInput.wheel.arrived()
+        case "gesture": PersonInput.gesture.arrived()
         case "file_drop", "text_drop": PersonInput.drop.arrived()
         default: break
         }

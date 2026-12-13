@@ -37,12 +37,12 @@ export function packPointerTelemetry(sample, event = sample) {
     ];
 }
 
-// The Swift host consumes samples immediately. Bound one coalesced burst by
-// the same 64-sample limit as Rune's winit timestamp and telemetry queues.
+// Each Swift event carries its own phase, coordinates, timestamp and telemetry.
+// Keep the newest samples when a burst would overflow Rune's touch ring.
 export function pointerSamples(kind, event) {
     if (kind !== 'pointermove' || (event.pointerType === 'touch' && event.button !== -1)) return [event];
     const samples = event.getCoalescedEvents?.();
-    return samples?.length ? samples.slice(-64) : [event];
+    return samples?.length ? samples.slice(-256) : [event];
 }
 
 export function forwardCanvasPointer(canvas, type, src) {
@@ -58,4 +58,85 @@ export function forwardCanvasPointer(canvas, type, src) {
     const PointerEvent = canvas.ownerDocument?.defaultView?.PointerEvent ?? globalThis.PointerEvent;
     const ev = typeof PointerEvent === 'function' ? new PointerEvent(type, init) : Object.assign({ type }, init);
     canvas.dispatchEvent(ev);
+}
+
+// WebKit sends cumulative trackpad deltas, often accompanied by Ctrl+wheel.
+// Ask the runtime once whether the hit target owns a pinch or rotation. Touch
+// pointers already deliver their own two-finger gestures through the runtime.
+export function mountWebKitGestures(canvas, signal, owns, localPoint, send) {
+    const doc = canvas.ownerDocument, win = doc.defaultView;
+    const options = { signal, passive: false };
+    const touches = new Set();
+    let stream = null, timer = null;
+    const point = e => Number.isFinite(e?.clientX) && Number.isFinite(e?.clientY) ? localPoint(e) : null;
+    const scale = e => Number.isFinite(e?.scale) && e.scale > 0 ? e.scale : null;
+    const rotation = e => Number.isFinite(e?.rotation) ? e.rotation : null;
+    function clearTimer() {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+    }
+    function arm(state) {
+        clearTimer();
+        timer = setTimeout(() => {
+            if (stream === state) end(null, true);
+        }, 1500);
+    }
+    function forward(state, phase, event, cancelled = false) {
+        const nextScale = scale(event) ?? state.scale;
+        const nextRotation = rotation(event) ?? state.rotation;
+        const scaleDelta = nextScale / state.scale - 1;
+        // Safari reports clockwise degrees, Rune uses counterclockwise degrees.
+        const rotationDegrees = state.rotation - nextRotation;
+        state.position = point(event) ?? state.position;
+        state.scale = nextScale;
+        state.rotation = nextRotation;
+        if (phase === 'changed' && !scaleDelta && !rotationDegrees) return;
+        send({ kind: 'gesture', phase, ...state.position, scaleDelta, rotationDegrees, cancelled,
+            shift: !!event?.shiftKey, ctrl: !!event?.ctrlKey, alt: !!event?.altKey, cmd: !!event?.metaKey });
+    }
+    function end(event, cancelled) {
+        const state = stream;
+        stream = null;
+        clearTimer();
+        if (state?.forwarding) forward(state, 'ended', event, cancelled);
+    }
+    function reset() {
+        touches.clear();
+        end(null, true);
+    }
+    doc.addEventListener('gesturestart', event => {
+        if (!owns(event.composedPath?.()[0] ?? event.target)) return;
+        end(null, true);
+        const position = point(event);
+        if (!send({ kind: 'gestureStart', ...position }) || signal.aborted) return;
+        event.preventDefault();
+        if (touches.size) {
+            stream = { forwarding: false };
+            return;
+        }
+        stream = { forwarding: true, position, scale: scale(event) ?? 1, rotation: rotation(event) ?? 0 };
+        arm(stream);
+        forward(stream, 'began', event);
+    }, options);
+    doc.addEventListener('gesturechange', event => {
+        if (!stream || !owns(event.composedPath?.()[0] ?? event.target)) return;
+        event.preventDefault();
+        if (stream.forwarding) {
+            arm(stream);
+            forward(stream, 'changed', event);
+        }
+    }, options);
+    doc.addEventListener('gestureend', event => end(event, false), { signal, passive: true });
+    canvas.addEventListener('pointerdown', event => {
+        if (event.pointerType !== 'touch') return;
+        touches.add(event.pointerId);
+        if (stream?.forwarding) end(null, true);
+    }, { signal, capture: true });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+        canvas.addEventListener(type, event => touches.delete(event.pointerId), { signal, capture: true });
+    }
+    win.addEventListener('blur', reset, { signal });
+    doc.addEventListener('visibilitychange', () => { if (doc.hidden) reset(); }, { signal });
+    signal.addEventListener('abort', () => { stream = null; clearTimer(); touches.clear(); }, { once: true });
+    return { get forwarding() { return stream?.forwarding === true; } };
 }

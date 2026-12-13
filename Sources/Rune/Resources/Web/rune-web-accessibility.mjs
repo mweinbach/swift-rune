@@ -1,4 +1,5 @@
 import { activeElementIn } from './rune-web-focus.mjs';
+import { isPasteChord } from './rune-web-keys.mjs';
 import { documentTag, isDocumentText, installDocumentSelectionStyle, applyDocumentNode, finishDocumentNode, applyScrollX, cssEscape, safeHref }
     from './rune-web-document-nodes.mjs';
 
@@ -853,6 +854,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         else if (event.type === 'click') action = 'press';
         else if (event.type === 'keydown') {
             if ((event.key === 'Tab' && !options.preserveHostFocus) || event.isComposing) return;
+            if (isPasteChord(event) && options.appImeActive?.()) return;
             // The mirror control edits its own value; its `input` event carries the replacement.
             if (automation && record.field && (isPrintableKey(event) || event.key === 'Backspace' || event.key === 'Delete')) return;
             if (event.key === 'Enter' || event.key === ' ') {

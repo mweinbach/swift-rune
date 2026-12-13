@@ -37,6 +37,7 @@ final class WebBrowserSession {
         var button: PointerButton?
         var base, anchor, focus: Int?
         var x, y, dx, dy, scale, h: Float?
+        var scaleDelta, rotationDegrees: Float?
         var visualBand: [Float]? {
             if let visual { return visual }
             guard kind == "visualViewport", let x, let y, let dy else { return nil }
@@ -605,6 +606,25 @@ final class WebBrowserSession {
                 let point = event.x.flatMap { x in event.y.flatMap { host.runtime.mapWindowPoint(x, $0) } }
                 guard let point = point ?? host.runtime.pointer() else { return false }
                 return host.runtime.hasMagnifyOrRotate(at: point)
+            case "gesture":
+                guard !host.config.webDocument, !host.config.fitContentHeight,
+                      let phase = event.phase.flatMap(GesturePhase.init(rawValue:)) else { return false }
+                let rt = host.runtime
+                let position = event.x.flatMap { x in event.y.flatMap { rt.mapWindowPoint(x, $0) } }
+                guard let point = position ?? rt.pointer() else { return false }
+                let zoom = event.scaleDelta.flatMap { $0.isFinite ? $0 : nil } ?? 0
+                let rotation = event.rotationDegrees.flatMap { $0.isFinite ? $0 : nil } ?? 0
+                let cancelled = event.cancelled == true || phase == .cancelled
+                let changed = phase == .changed && !cancelled
+                if changed && zoom == 0 && rotation == 0 { return false }
+                rt.dispatchModifiers(event.keyModifiers.mods, at: now)
+                if !changed || zoom != 0 {
+                    _ = rt.magnify(MagnifyEvent(delta: zoom, phase: phase, cancelled: cancelled), at: point, now: now)
+                }
+                if !changed || rotation != 0 {
+                    _ = rt.rotate(RotateEvent(degrees: rotation, phase: phase, cancelled: cancelled), at: point, now: now)
+                }
+                return true
             case "hover":
                 guard !host.runtime.touching() else { return false }
                 guard let point = host.runtime.mapWindowPoint(event.x ?? 0, event.y ?? 0) else {
@@ -1107,7 +1127,7 @@ final class WebBrowserSession {
            fieldUpdate == nil {
             fieldUpdate = FieldUpdate(field: currentField(), activate: false)
         }
-        let noAutoRedraw = event.kind == "pageScroll" || event.kind == "pageScrollX" || event.kind == "wheel"
+        let noAutoRedraw = event.kind == "gesture" || event.kind == "pageScroll" || event.kind == "pageScrollX" || event.kind == "wheel"
             || event.kind == "hover" || event.kind == "pointermove"
             || event.kind == "keyup" || event.kind == "mods" || event.kind == "init"
             || event.kind == "viewport" || event.kind == "visualViewport"
@@ -1266,6 +1286,34 @@ extension WebBrowserSession {
             case .link: return false
             }
             return owner.send(event, at: now)
+        }
+        // Pin a phase sequence to the child which claimed the start. Moving
+        // across another window must not hand it a partial gesture.
+        if event.kind == "gestureStart" || event.kind == "gesture_start" {
+            clients.gestureTarget = nil
+            let point = event.x.flatMap { x in event.y.map { Vec2(x, $0) } } ?? manager.lastPointer
+            guard let point, let hit = manager.hitTest(point) else { return nil }
+            guard hit.region == .content, let slot = manager.slots[hit.id], let child = slot.child else {
+                return false
+            }
+            let local = manager.local(point, slot: slot)
+            event.x = local.x
+            event.y = local.y
+            let claimed = child.session().send(event, at: now)
+            if claimed { clients.gestureTarget = hit.id }
+            return claimed
+        }
+        if event.kind == "gesture", let id = clients.gestureTarget {
+            if event.phase == "ended" || event.phase == "cancelled" || event.cancelled == true {
+                clients.gestureTarget = nil
+            }
+            guard let slot = manager.slots[id], let child = slot.child else { return false }
+            if let x = event.x, let y = event.y {
+                let local = manager.local(Vec2(x, y), slot: slot)
+                event.x = local.x
+                event.y = local.y
+            }
+            return child.session().send(event, at: now)
         }
         guard manager.hasVisible || manager.hasActivePointer else { return nil }
         switch event.kind {

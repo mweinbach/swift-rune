@@ -48,7 +48,23 @@ struct WebViewportResolution: Equatable {
 enum WebViewportKeyboard: Equatable {
     case unset
     case baseline(Vec2)
-    case resized(Vec2)
+    case opening(Vec2, lastHeight: Float)
+    // An unfocused resize inferred from 100lvh is provisional until the
+    // browser updates that probe or a text editor acquires focus.
+    case resized(Vec2, lastHeight: Float, inferred: Bool)
+
+    var isResized: Bool {
+        if case .resized = self { return true }
+        return false
+    }
+
+    var lastHeight: Float? {
+        switch self {
+        case .unset: nil
+        case .baseline(let size): size.y
+        case .opening(_, let height), .resized(_, let height, _): height
+        }
+    }
 
     private static let epsilon: Float = 1
     private static let closeThreshold: Float = 80
@@ -82,7 +98,7 @@ enum WebViewportKeyboard: Equatable {
         switch self {
         case .unset:
             self = .baseline(size)
-        case .baseline(let base):
+        case .baseline(let base), .opening(let base, _):
             if abs(width - base.x) > eps || height >= base.y - eps {
                 self = .baseline(size)
                 break
@@ -90,15 +106,19 @@ enum WebViewportKeyboard: Equatable {
             let shrink = base.y - height
             let stable = sample.largeHeight.isFinite && sample.largeHeight >= base.y - eps
             if sample.textFocused ? shrink >= 100 : (stable && shrink >= 150) {
-                self = .resized(base)
+                self = .resized(base, lastHeight: height, inferred: !sample.textFocused)
                 next.unoccluded = Vec2(width, base.y)
                 next.keyboardResizes = true
-            } else if !sample.textFocused {
-                self = .baseline(size)
+            } else {
+                self = sample.textFocused ? .opening(base, lastHeight: height) : .baseline(size)
             }
-            // Keep the original baseline while a focused keyboard animates into view.
-        case .resized(let base):
-            if !onSurfaceResize(size) {
+        case .resized(let base, _, let inferred):
+            let largeShrank = sample.largeHeight.isFinite && sample.largeHeight > 0 &&
+                sample.largeHeight < base.y - eps
+            if inferred && !sample.textFocused && largeShrank {
+                self = .baseline(size)
+            } else if !onSurfaceResize(size) {
+                self = .resized(base, lastHeight: height, inferred: inferred && !sample.textFocused)
                 next.unoccluded = Vec2(width, base.y)
                 next.keyboardResizes = true
             }
@@ -106,32 +126,64 @@ enum WebViewportKeyboard: Equatable {
         return next
     }
 
+    func followCaret(after previous: Self, sample: WebViewportSample, inset: Float, previousInset: Float) -> Bool {
+        guard sample.textFocused, !sample.embedded, sample.hoverNone else { return false }
+        if inset > previousInset + Self.epsilon || (isResized && !previous.isResized) { return true }
+        guard let before = previous.lastHeight, let after = lastHeight, after < before - Self.epsilon else {
+            return false
+        }
+        switch self {
+        case .opening, .resized(_, _, inferred: false): return true
+        default: return false
+        }
+    }
+
+    func followCaretOnResize(from before: Float, to after: Float, embedded: Bool,
+                             hoverNone: Bool, textFocused: Bool) -> Bool {
+        isResized && !embedded && hoverNone && textFocused && before.isFinite && after.isFinite &&
+            after > 0 && (after < before - Self.epsilon || before <= Self.epsilon)
+    }
+
     mutating func onSurfaceResize(_ size: Vec2) -> Bool {
-        guard case .resized(let base) = self,
-              size.x.isFinite, size.y.isFinite, size.x > 0, size.y > 0,
-              abs(size.x - base.x) > Self.epsilon || size.y >= base.y - Self.closeThreshold else { return false }
-        self = .baseline(size)
-        return true
+        guard size.x.isFinite, size.y.isFinite, size.x > 0, size.y > 0 else { return false }
+        switch self {
+        case .opening(let base, _):
+            if abs(size.x - base.x) > Self.epsilon || size.y >= base.y - Self.epsilon {
+                self = .baseline(size)
+            }
+            return false
+        case .resized(let base, _, _):
+            guard abs(size.x - base.x) > Self.epsilon || size.y >= base.y - Self.closeThreshold else { return false }
+            self = .baseline(size)
+            return true
+        default:
+            return false
+        }
     }
 
     mutating func resetForHover() -> Bool {
-        guard case .resized = self else { return false }
-        self = .unset
-        return true
+        let wasResized = isResized
+        switch self {
+        case .opening, .resized: self = .unset
+        default: break
+        }
+        return wasResized
     }
 }
 
 extension Runtime {
     @discardableResult
     func syncWebViewport(_ next: WebViewportResolution) -> Bool {
-        let insetChanged = keyboardInset() != next.keyboardInset
-        if insetChanged { setKeyboardInset(next.keyboardInset) }
+        // Caret follow is gated by the focused mobile host. Falling insets
+        // during keyboard dismissal must not pull the selection back on screen.
+        let insetChanged = keyboardInset() != next.keyboardInset && cxSettings.keyboard.setImmediate(next.keyboardInset)
+        if insetChanged { keyboardMetricsChanged() }
         let before = cxSettings.viewportState
         let visualMoved = visualViewportY != next.visualViewportY
         visualViewportY = next.visualViewportY
         cxSettings.viewportState.setUnoccluded(next.unoccluded)
         cxSettings.viewportState.keyboardResizes = next.keyboardResizes
-        let readChanged = windowSizeRead && (visualMoved || cxSettings.viewportState != before)
+        let readChanged = windowReadAxes == .both && (visualMoved || cxSettings.viewportState != before)
         if readChanged && !insetChanged { markNeedsCommit() }
         let relayout = visualMoved && !readChanged && requestAnchorRelayout()
         return readChanged || insetChanged || relayout

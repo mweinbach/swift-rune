@@ -1,4 +1,5 @@
 import { mountRuneDrop } from './rune-web-drop.mjs';
+import { activeElementIn } from './rune-web-focus.mjs';
 import { encodePngAsync, writeClipboardImage } from './rune-clipboard-image.mjs';
 // Native clipboard events grant synchronous access for that action. A Rune button's
 // Tx clipboard request uses the Async Clipboard API during the originating user gesture,
@@ -11,6 +12,18 @@ const MAX_WEB_FILES = 32;
 const MAX_DROP_TEXT = 1048576;
 
 const webFiles = new Map();
+const handledPastes = new WeakSet();
+
+function editableTarget(target) {
+    let el = target?.nodeType === 3 ? target.parentElement : target;
+    if (el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA' || el?._autoTextbox) return true;
+    for (; el; el = el.parentElement) {
+        if (el.isContentEditable) return true;
+        const attr = el.getAttribute?.('contenteditable');
+        if (attr != null) return attr.toLowerCase() !== 'false';
+    }
+    return false;
+}
 let nextWebFile = 1;
 
 // Drop, paste and picker offers occupy one unsigned 32-bit namespace.
@@ -404,11 +417,29 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, host = {}
         }
     }
 
+    // With a mirrored selection the browser can paste into its DOM container
+    // instead of the hidden app editor. Never claim another island's selection.
+    function ownsAppPaste(target) {
+        const active = activeElementIn(canvas);
+        if (editableTarget(target) || (active !== fields.activeEditor() && editableTarget(active))) return false;
+        const inMirror = node => node?.nodeType && host.surfaces?.some(root => root.contains(node));
+        if (inMirror(target)) return true;
+        const documentTarget = node => node === doc || node === doc.body || node === doc.documentElement;
+        if (!documentTarget(target) && !host.isSurface?.(target) && target !== canvas) return false;
+        return active === fields.activeEditor() || active === canvas || inMirror(active)
+            || (host.allowDocumentPaste && (!active || documentTarget(active)));
+    }
+
     function native(event) {
-        if (!event.isTrusted || event.defaultPrevented) return;
-        if (event.target?.hasAttribute?.('data-rune-clipboard')) return;
-        const field = fields.clipboardTarget(event.target);
-        if (event.target !== canvas && !field) return;
+        if (signal.aborted || !event.isTrusted || event.defaultPrevented || handledPastes.has(event)) return;
+        const target = event.composedPath?.()[0] ?? event.target;
+        if (target?.hasAttribute?.('data-rune-clipboard')) return;
+        const field = fields.clipboardTarget(target);
+        if (!field) {
+            if (event.type === 'paste' && fields.appImeActive?.()) {
+                if (!ownsAppPaste(target)) return;
+            } else if (target !== canvas) return;
+        }
         if (field === 'password' && event.type !== 'paste') {
             event.preventDefault();
             return;
@@ -416,6 +447,11 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, host = {}
         const data = event.clipboardData;
         if (!data) return;
         if (event.type === 'paste') {
+            handledPastes.add(event);
+            if (host.suppressPaste?.()) {
+                event.preventDefault();
+                return;
+            }
             const rawFiles = field !== 'password' ? clipboardFiles(data) : [];
             const files = offerWebFiles(rawFiles);
             const content = {
@@ -504,6 +540,7 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, host = {}
         signal,
     });
 
+    for (const surface of host.surfaces ?? []) surface.addEventListener('paste', native, { signal });
     for (const type of ['copy', 'cut', 'paste']) doc.addEventListener(type, native, { signal });
     return { drain };
 }

@@ -95,6 +95,7 @@ struct KeyboardInsetTracker {
     private(set) var target: Float = 0
     private var animation: Animation?
     private var drag: Drag?
+    var hostTracksDismissal = false
     var dismissRequested = false
     var blurPending = false
     var lastFrame: Double?
@@ -294,7 +295,12 @@ extension Runtime {
             guard keyboardInset() > 0 || keyboardInsetTarget() > 0 || blur else { return }
             cxSettings.keyboard.dismissRequested = true
             if blur { cxSettings.keyboard.blurPending = true }
-            animateKeyboardInset(0, duration: KeyboardInsetTracker.defaultDuration, curve: .iosKeyboard)
+            if cxSettings.keyboard.hostTracksDismissal {
+                // The browser reports the real dismiss animation through visualViewport.
+                markNeedsCommit()
+            } else {
+                animateKeyboardInset(0, duration: KeyboardInsetTracker.defaultDuration, curve: .iosKeyboard)
+            }
         case .interactive:
             if !horizontal { cxSettings.keyboard.beginInteractive(y: origin.y, time: downTime) }
         }

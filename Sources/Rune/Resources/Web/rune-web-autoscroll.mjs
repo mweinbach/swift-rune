@@ -1,3 +1,5 @@
+import { isPasteChord } from './rune-web-keys.mjs';
+
 // The WASI runtime is shared across desktop, mobile and embedded browsers.
 // Keep platform policy in Swift. Escape the field separator in browser hints.
 export function navigatorPlatformHint(nav = globalThis.navigator) {
@@ -65,14 +67,20 @@ export function mountRuneAutoscroll(canvas, mirror, fields, signal, { key, disar
         }, capture);
     }
     win.addEventListener('keydown', event => {
-        if (!active || !owns(event.target) || event.isComposing || fields.isComposing() || event.keyCode === 229 ||
+        if ((!active && suppression === null) || !owns(event.composedPath?.()[0] ?? event.target)
+            || event.isComposing || fields.isComposing() || event.keyCode === 229 ||
             ['Control', 'Shift', 'Alt', 'Meta', 'AltGraph'].includes(event.key)) return;
+        if (!active) {
+            if (isPasteChord(event)) clear();
+            return;
+        }
         event.preventDefault();
         event.stopImmediatePropagation();
         key(event, field(event.target));
     }, capture);
     return {
         get active() { return active; },
+        get suppressPaste() { return active || suppression !== null; },
         sync(value) {
             const next = Boolean(value);
             if (signal.aborted || active === next) return;

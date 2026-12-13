@@ -158,3 +158,35 @@ extension WebWheelMetaTests {
         }
     }
 }
+
+extension WebWheelMetaTests {
+    @Test func safariGesturesKeepIndependentPhasesAndEndBothOnCancellation() {
+        struct Model {
+            var zoom: [MagnifyEvent] = []
+            var rotation: [RotateEvent] = []
+        }
+        let app = AppSpec(size: Vec2(200, 200), state: Model()) { _, _ in
+            el().sizeFull()
+                .onMagnify { model, event, _ in model.zoom.append(event); return true }
+                .onRotate { model, event, _ in model.rotation.append(event); return true }
+        }
+        let host = WebAppHost(spec: app)
+        let session = WebBrowserSession(host)
+        _ = host.runtime.frame(at: 0)
+        func send(_ json: String) -> Bool { session.send(Data(json.utf8), at: 0.1) }
+        #expect(send(#"{"kind":"gestureStart","x":50,"y":70}"#))
+        #expect(send(#"{"kind":"gesture","phase":"began","x":50,"y":70}"#))
+        #expect(send(#"{"kind":"gesture","phase":"changed","scaleDelta":0.5}"#))
+        #expect(send(#"{"kind":"gesture","phase":"changed","rotationDegrees":-10}"#))
+        #expect(!send(#"{"kind":"gesture","phase":"changed"}"#))
+        #expect(!send(#"{"kind":"gesture","phase":"invalid","scaleDelta":1}"#))
+        #expect(send(#"{"kind":"gesture","phase":"ended","cancelled":true}"#))
+        let model = host.runtime.state
+        #expect(model.zoom.map(\.delta) == [0, 0.5, 0])
+        #expect(model.rotation.map(\.degrees) == [0, -10, 0])
+        #expect(model.zoom.map(\.phase) == [.began, .changed, .ended])
+        #expect(model.rotation.map(\.phase) == [.began, .changed, .ended])
+        #expect(model.zoom.last?.cancelled == true && model.rotation.last?.cancelled == true)
+        #expect(model.zoom.allSatisfy { $0.x == 50 && $0.y == 70 })
+    }
+}

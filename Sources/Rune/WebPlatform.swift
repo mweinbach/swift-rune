@@ -703,6 +703,7 @@ public final class WebAppHost<State> {
         reports: FrameReports<State>? = nil
     ) {
         self.runtime = runtime
+        runtime.cxSettings.keyboard.hostTracksDismissal = true
         browserPacing = WebFramePacing(settings: runtime.sharedWindowSettings)
         if runtime.webModelAccess == nil { runtime.webModelAccess = WebModelAccess() }
         runtime.setLiveWaker(liveWaker)
@@ -833,26 +834,26 @@ public final class WebAppHost<State> {
     @discardableResult
     public func setVisualViewport(_ values: [Float]?, largeHeight: Float = 0) -> Bool {
         let next = WebVisualViewport(values)?.band
-        let moved = next?.top != visualViewport?.top
-            || next?.bottom != visualViewport?.bottom
-            || next?.layoutHeight != visualViewport?.layoutHeight
         visualViewport = next
         let large = largeHeight.isFinite ? max(0, largeHeight) : 0
         let largeChanged = largeViewportHeight != large
         largeViewportHeight = large
-        let textFocused = runtime.webImeTarget != .none
-        let embedded = config.webDocument ||
-            (config.canvasId != nil && (!config.fullViewport || config.fitContentHeight))
-        let resolution = viewportKeyboard.step(WebViewportSample(
+        let sample = WebViewportSample(
             layout: runtime.cxSettings.zoomState.window, largeHeight: large, visual: next,
-            embedded: embedded, hoverNone: runtime.hoverNone(), textFocused: textFocused
-        ))
+            embedded: embeddedViewport, hoverNone: runtime.hoverNone(), textFocused: runtime.webImeTarget != .none
+        )
+        let previous = viewportKeyboard
+        let resolution = viewportKeyboard.step(sample)
+        let follow = viewportKeyboard.followCaret(after: previous, sample: sample,
+            inset: resolution.keyboardInset, previousInset: runtime.keyboardInset())
         let needsFrame = runtime.syncWebViewport(resolution)
-        if textFocused && moved && resolution.visualViewportY != nil {
-            runtime.selectionState.pendingFollowCaret = true
-        }
+        if follow { runtime.selectionState.pendingFollowCaret = true }
         if largeChanged { runtime.markNeedsCommit() }
-        return needsFrame || largeChanged || (moved && textFocused)
+        return needsFrame || largeChanged || follow
+    }
+
+    private var embeddedViewport: Bool {
+        config.webDocument || (config.canvasId != nil && (!config.fullViewport || config.fitContentHeight))
     }
 
     private var canvasRaf: WebRafState = .idle
@@ -1073,6 +1074,10 @@ public final class WebAppHost<State> {
         let layoutSize = config.webDocument ? fixed : nextSize
         let points = Vec2(Float(layoutSize.0) / devicePixelRatio, Float(layoutSize.1) / devicePixelRatio)
         if viewportKeyboard.onSurfaceResize(points) { runtime.clearWebResizedViewport() }
+        if viewportKeyboard.followCaretOnResize(from: runtime.cxSettings.zoomState.window.y, to: points.y,
+            embedded: embeddedViewport, hoverNone: runtime.hoverNone(), textFocused: runtime.webImeTarget != .none) {
+            runtime.selectionState.pendingFollowCaret = true
+        }
         let layoutChanged = runtime.cxSettings.zoomState.window != points
         if shouldReconfig || scaleChanged || layoutChanged {
             _ = WebMath.stepResizeRedraw(&resizeRedraw, event: .resized)
@@ -1088,6 +1093,15 @@ public final class WebAppHost<State> {
     }
 
     func syncField(activate: Bool) {
+        if runtime.takeKeyboardDismissRequest() {
+            fieldMirrorStale = false
+            fieldMirror = nil
+            onFieldChange?(nil, false)
+            return
+        }
+        // Wait for touchend's browser activation, except when dismissing an
+        // existing keyboard. An intervening frame must not refocus its proxy.
+        if runtime.cxSettings.keyboard.blurPending || (!activate && runtime.touching()) { return }
         let next: WebFieldMirror?
         switch runtime.webImeTarget {
         case .none:

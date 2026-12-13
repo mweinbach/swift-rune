@@ -16,6 +16,7 @@ import Foundation
     private var serial: UInt64 = 1 << 52
     private var popupSerial: UInt64?
     var dropTarget: Int?
+    var gestureTarget: Int?
 
     init(_ manager: InCanvasManager?) { self.manager = manager }
 

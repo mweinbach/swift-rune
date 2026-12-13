@@ -4,7 +4,7 @@ import {mountWindowKeyboard} from './rune-web-keyboard.mjs';
 import {finishGPUFrame, HandoverTimeout, readHandoverDrift} from './rune-web-handover.mjs';
 import {mountRuneCaptures} from './rune-web-capture.mjs';
 import { mountTouchHandles } from './rune-web-touch-handles.mjs';
-import { forwardCanvasPointer, packPointerTelemetry, pointerSamples, rememberWheelSource, wheelMetadata } from './rune-web-pointer.mjs';
+import { forwardCanvasPointer, mountWebKitGestures, packPointerTelemetry, pointerSamples, rememberWheelSource, wheelMetadata } from './rune-web-pointer.mjs';
 import { fieldReplacement, mountAppIme } from './rune-web-ime.mjs';
 import { mountFullScreen } from './rune-web-fullscreen.mjs';
 import { presentWebShare } from './rune-web-share.mjs';
@@ -41,7 +41,7 @@ import { createRuneRecorderHost } from './rune-web-recorder.mjs';
 import { createRuneSurfaceHost } from './rune-web-surfaces.mjs';
 import { createRuneImageDecoder } from './rune-web-images.mjs';
 import { formatFsaTypes, formatPickerAccept, pickerAriaLabel, pickerRequests } from './rune-web-file-picker.mjs';
-import { FIELD_CONTROL_KEYS, webModifierState } from './rune-web-keys.mjs';
+import { FIELD_CONTROL_KEYS, isPasteChord, webModifierState } from './rune-web-keys.mjs';
 import { mountRuneDevState } from './rune-web-dev-state.mjs';
 import { createRuneWakeLock } from './rune-web-wake-lock.mjs';
 import { printRuneJob } from './rune-web-print.mjs';
@@ -804,6 +804,7 @@ export function mountRuneFields(canvas, send, placeEditor, { isPopupOpen, isPage
 
     return {
         activeEditor() { return activeField(); },
+        appImeActive() { return !composing && appIme.owns(textarea); },
         ownsEditor,
         isComposing() { return composing; },
         clipboardTarget(target) {
@@ -1029,6 +1030,7 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
     const accessibility = wasm.rune_web_accessibility
         ? mountRuneAccessibility(canvas, send, Boolean(page), {
             testIdAttribute: config.testIdAttribute, automation: config.webAutomation,
+            appImeActive: () => fields.appImeActive(),
             preserveHostFocus: !page && config.preserveHostFocus,
             embedded: Boolean(shared || (!layout.full && !page)),
             clickThroughEmpty: Boolean(config.clickThroughEmpty)
@@ -1082,6 +1084,8 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
         const bytes = new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size);
         return JSON.parse(decoder.decode(bytes));
     }, listeners.signal, {
+        allowDocumentPaste: !shared && (layout.full || page) && !config.clickThroughEmpty && !hostFocus,
+        suppressPaste: () => autoscroll?.suppressPaste,
         clipboardImage(id, mode) {
             if (!wasm.rune_web_clipboard_image) return null;
             const size = wasm.rune_web_clipboard_image(Number(id), mode);
@@ -1631,7 +1635,7 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
     }
 
     const QUIET_EVENTS = new Set([
-        'pageScroll', 'pageScrollX', 'wheel', 'keyup', 'mods',
+        'pageScroll', 'pageScrollX', 'wheel', 'gesture', 'keyup', 'mods',
         'visualViewport', 'fieldBlur', 'pointerMotion', 'pointerLock',
         'touchHold', 'touchHoldConfirm', 'gestureStart', 'clipboardCopyAck', 'fileDialog', 'shareReply', 'visibility'
     ]);
@@ -2243,6 +2247,7 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
         }
         canvas.addEventListener('keydown', event => {
             if (page && !page.focused && ['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(event.key)) return;
+            if (clipboard && fields.appImeActive() && isPasteChord(event)) return;
             if (clipboard && (event.ctrlKey || event.metaKey) && !event.altKey && !event.getModifierState?.('AltGraph') &&
                 ['c', 'x', 'v'].includes(event.key.toLowerCase())) return;
             if (event.isComposing) return;
@@ -2357,8 +2362,17 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
             syncClickThrough = mountClickThrough(canvas, accessibility?.root, listeners.signal,
                 localPoint, () => send({ kind: 'leave' }), () => autoscroll?.active);
         }
+        const gestures = !page && !config.fitContentHeight
+            ? mountWebKitGestures(canvas, listeners.signal,
+                node => node === canvas || touchHandles?.contains(node)
+                    || (node?.nodeType && accessibility?.root?.contains(node)), localPoint, send)
+            : null;
         // Wheel events: ease Firefox line-notches, handle DOM_DELTA_PAGE, preserve unclaimed pinch-zoom (#2609).
         canvas.addEventListener('wheel', event => {
+            if (gestures?.forwarding && event.ctrlKey && !event.altKey) {
+                event.preventDefault();
+                return;
+            }
             const point = localPoint(event);
             if (!point) return;
             const handled = send({ kind: 'wheel', ...point, dx: event.deltaX, dy: event.deltaY,
@@ -2369,21 +2383,6 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
                 alt: event.altKey, cmd: event.metaKey, isMac: IS_MAC, isFirefox: IS_FIREFOX });
             if (handled) event.preventDefault();
         }, { ...options, passive: false });
-        // Preserve unclaimed Safari pinch-zoom (#2609).
-        if (!page && !config.fitContentHeight) {
-            let gestureActive = false;
-            const ownsGestureTarget = t => t === canvas || touchHandles?.contains(t) || (accessibility?.root && t instanceof Node && accessibility.root.contains(t));
-            focusDocument.addEventListener('gesturestart', event => {
-                if (!ownsGestureTarget(event.target)) return;
-                const point = Number.isFinite(event.clientX) && Number.isFinite(event.clientY) ? localPoint(event) : null;
-                gestureActive = send({ kind: 'gestureStart', ...(point ?? {}) });
-                if (gestureActive) event.preventDefault();
-            }, { ...options, passive: false });
-            focusDocument.addEventListener('gesturechange', event => {
-                if (gestureActive && ownsGestureTarget(event.target)) event.preventDefault();
-            }, { ...options, passive: false });
-            focusDocument.addEventListener('gestureend', () => { gestureActive = false; }, { ...options, passive: true });
-        }
         // Forward wheel, touch, and primary drags over armed external links in the a11y mirror (#2181).
         if (!page && accessibility?.root) {
             const a11y = accessibility.root;

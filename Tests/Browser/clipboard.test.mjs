@@ -256,3 +256,96 @@ test('secure paste never queries item files or offers photos', () => {
     assert.equal(calls, 0);
     assert.ok(!sent.some(e => e.kind === 'clipboardPrepareImagePaste' || e.clipboard?.files));
 });
+
+function appPasteFixture() {
+    const listeners = new Map();
+    const doc = {
+        body: { nodeType: 1 }, documentElement: { nodeType: 1 }, defaultView: {},
+        addEventListener(type, handler) {
+            if (type === 'paste') listeners.set(handler, handler);
+        }
+    };
+    function island({ full = false, ime = true, suppress = false, handled = true } = {}) {
+        const sent = [], controller = new AbortController();
+        const proxy = { nodeType: 1, tagName: 'TEXTAREA' };
+        const canvas = { nodeType: 1, ownerDocument: doc };
+        const mirror = {
+            nodeType: 1,
+            contains(node) { return node === this || this === node.parentElement || this === node.parentElement?.parentElement; },
+            addEventListener(type, handler) { if (type === 'paste') this.paste = handler; }
+        };
+        const fields = {
+            appImeActive: () => ime,
+            activeEditor: () => proxy,
+            clipboardTarget: node => node === proxy && doc.activeElement === proxy ? 'plain' : null
+        };
+        mountRuneClipboard(canvas, fields, event => { sent.push(event); return handled; }, () => [], controller.signal, {
+            surfaces: [mirror], suppressPaste: () => suppress, allowDocumentPaste: full
+        });
+        return { mirror, proxy, canvas, sent, controller };
+    }
+    function paste(target, options = {}) {
+        const event = {
+            type: 'paste', isTrusted: true, target, defaultPrevented: false,
+            clipboardData: { files: [], getData: type => ({ 'text/plain': 'hello', 'text/html': '<b>hello</b>' })[type] ?? '' },
+            preventDefault() { this.defaultPrevented = true; }, ...options
+        };
+        target.parentElement?.paste?.(event);
+        for (const fn of listeners.values()) fn(event);
+        return event.defaultPrevented;
+    }
+    return { doc, island, paste };
+}
+
+test('app IME paste follows the selected accessibility mirror exactly once across bubbling and shadow roots', () => {
+    const { doc, island, paste } = appPasteFixture();
+    const first = island(), second = island({ handled: false });
+    doc.activeElement = second.proxy;
+    const button = { nodeType: 1, tagName: 'BUTTON', parentElement: second.mirror };
+    assert.equal(paste(button), false);
+    assert.equal(second.sent.length, 1);
+    assert.equal(second.sent[0].kind, 'clipboardPaste');
+    assert.equal(second.sent[0].clipboard.html, '<b>hello</b>');
+    assert.equal(paste(doc.body, { composedPath: () => [button, second.mirror] }), false);
+    assert.equal(second.sent.length, 2);
+    assert.equal(first.sent.length, 0);
+    second.controller.abort();
+    paste(button);
+    assert.equal(second.sent.length, 2);
+});
+
+test('app IME leaves native editing, other islands, inactive fields and preempted pastes alone', () => {
+    const { doc, island, paste } = appPasteFixture();
+    const { mirror, sent, proxy } = island();
+    const label = { nodeType: 1, parentElement: mirror };
+    doc.activeElement = doc.body;
+    assert.equal(paste(doc.body), false);
+    doc.activeElement = proxy;
+    const editor = { nodeType: 1, parentElement: mirror, getAttribute: k => k === 'contenteditable' ? 'true' : null };
+    for (const target of [editor, { nodeType: 3, parentElement: editor },
+        { nodeType: 1, tagName: 'INPUT', parentElement: mirror }, { nodeType: 1 }]) {
+        assert.equal(paste(target), false);
+    }
+    assert.equal(paste(label, { isTrusted: false }), false);
+    assert.equal(paste(label, { defaultPrevented: true }), true);
+    doc.activeElement = { tagName: 'TEXTAREA' };
+    assert.equal(paste(label), false);
+    const plain = island({ ime: false });
+    doc.activeElement = plain.proxy;
+    assert.equal(paste({ nodeType: 1, parentElement: plain.mirror }), false);
+    assert.deepEqual(plain.sent, []);
+    assert.deepEqual(sent, []);
+    doc.activeElement = proxy;
+    assert.equal(paste(doc.body), true);
+    assert.equal(sent.length, 1);
+});
+
+test('fullscreen app IME catches body pastes and respects middle-paste suppression', () => {
+    for (const suppress of [true, false]) {
+        const { doc, island, paste } = appPasteFixture();
+        const { sent } = island({ full: true, suppress });
+        doc.activeElement = doc.body;
+        assert.equal(paste(doc.body), true);
+        assert.equal(sent.length, suppress ? 0 : 1);
+    }
+});

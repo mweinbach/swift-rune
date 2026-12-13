@@ -3,6 +3,11 @@
 
 const modState = (event, name) => typeof event?.getModifierState === 'function' && !!event.getModifierState(name);
 
+export function isPasteChord(event) {
+    return ((event.metaKey || event.ctrlKey) && !modState(event, 'AltGraph') && event.key?.toLowerCase() === 'v')
+        || (event.shiftKey && event.key === 'Insert');
+}
+
 /// Lock and extra modifier flags the browser reports via `getModifierState`, in the same bit
 /// layout as upstream's `syncMods` (shift 1, ctrl 2, alt 4, meta 8, CapsLock 16, NumLock 32,
 /// ScrollLock 64, AltGraph 128, Hyper 256).

@@ -30,7 +30,7 @@ struct WebViewportKeyboardTests {
         var keyboard = WebViewportKeyboard.unset
         _ = keyboard.step(sample(780, large: 844, focused: false))
         #expect(keyboard.step(sample(720)) == WebViewportResolution())
-        #expect(keyboard == .baseline(Vec2(390, 780)))
+        #expect(keyboard == .opening(Vec2(390, 780), lastHeight: 720))
         for height: Float in [660, 460, 410, 520] {
             let resolution = keyboard.step(sample(height))
             #expect(resolution.unoccluded == Vec2(390, 780))
@@ -44,6 +44,90 @@ struct WebViewportKeyboardTests {
         #expect(zoomed.keyboardResizes && zoomed.keyboardInset == 0)
         #expect(keyboard.step(sample(720, large: 844)) == WebViewportResolution())
         #expect(keyboard == .baseline(Vec2(390, 720)))
+    }
+
+    @Test func aLateLargeHeightSampleReleasesAnUnfocusedSplitScreenResize() {
+        var keyboard = WebViewportKeyboard.unset
+        _ = keyboard.step(sample(800, focused: false))
+        let early = keyboard.step(sample(490, large: 800, focused: false))
+        #expect(early.keyboardResizes)
+        let split = keyboard.step(sample(490, large: 490, focused: false))
+        #expect(!split.keyboardResizes && split.unoccluded == nil)
+        #expect(keyboard == .baseline(Vec2(390, 490)))
+
+        _ = keyboard.step(sample(800, focused: false))
+        _ = keyboard.step(sample(490, large: 800, focused: false))
+        _ = keyboard.step(sample(490, large: 490, focused: true))
+        let focusedResize = keyboard.step(sample(480, large: 480, focused: false))
+        #expect(focusedResize.unoccluded == Vec2(390, 800))
+    }
+
+    @Test func caretFollowsActualMobileShrinkAndIgnoresDuplicateFramesAndDismissal() {
+        var keyboard = WebViewportKeyboard.unset
+        var inset: Float = 0
+        func follow(_ value: WebViewportSample) -> Bool {
+            let before = keyboard
+            let resolution = keyboard.step(value)
+            defer { inset = resolution.keyboardInset }
+            return keyboard.followCaret(after: before, sample: value, inset: resolution.keyboardInset, previousInset: inset)
+        }
+        #expect(!follow(sample(800)))
+        #expect(follow(sample(760)))
+        #expect(!follow(sample(760)))
+        #expect(follow(sample(700)))
+        #expect(!follow(sample(700)))
+        #expect(follow(sample(500)))
+        #expect(!follow(sample(640)))
+        #expect(keyboard.followCaretOnResize(from: 700, to: 500, embedded: false, hoverNone: true, textFocused: true))
+        #expect(!keyboard.followCaretOnResize(from: 700, to: 500, embedded: true, hoverNone: true, textFocused: true))
+        #expect(!follow(sample(800)))
+        var overlay = sample(800)
+        overlay.visual = (0, 500, 800)
+        #expect(follow(overlay))
+        overlay.visual = (10, 500, 800)
+        #expect(!follow(overlay))
+        overlay.visual = (10, 610, 800)
+        #expect(!follow(overlay))
+        overlay.visual = (0, 300, 800)
+        overlay.hoverNone = false
+        #expect(!follow(overlay))
+        overlay.hoverNone = true
+        overlay.textFocused = false
+        overlay.visual = (0, 200, 800)
+        #expect(!follow(overlay))
+    }
+
+    @Test @MainActor func dismissOnDragDropsTheFieldImmediatelyAndUsesBrowserInsets() {
+        struct Model { var text = TextEdit("Hello") }
+        let spec = AppSpec<Model>(title: "Form", size: Vec2(390, 800), state: Model()) { _, _ in
+            let list: El<Model> = col().key("list").size(390, 430).scrollY().keyboardDismissMode(.onDrag)
+                .child(el().size(390, 1200))
+            return col().sizeFull().child(list).child(textInput(key: "field", \.text).size(390, 50))
+        }
+        let host = WebAppHost(spec: spec)
+        let runtime = host.runtime
+        _ = runtime.frame(at: 0)
+        runtime.update { _, tx in tx.focus("field") }
+        _ = host.setVisualViewport([0, 500, 800])
+        _ = runtime.frame(at: 0.01)
+        host.syncField(activate: true)
+        #expect(host.fieldMirror != nil)
+        var dismissals = 0
+        host.onFieldChange = { field, activate in
+            if field == nil && !activate { dismissals += 1 }
+        }
+        runtime.touchDown(id: 1, at: Vec2(100, 200), time: 0.02)
+        runtime.touchMove(id: 1, at: Vec2(100, 230), time: 0.04)
+        host.syncField(activate: false)
+        #expect(dismissals == 1 && host.fieldMirror == nil)
+        #expect(!runtime.keyboardDismissRequested() && !runtime.keyboardInsetAnimating())
+        #expect(runtime.keyboardInset() == 300)
+        _ = runtime.frame(at: 0.06)
+        _ = host.setVisualViewport([0, 690, 800])
+        #expect(runtime.keyboardInset() == 110)
+        runtime.touchUp(id: 1, at: Vec2(100, 230), time: 0.08)
+        _ = host.setVisualViewport([0, 800, 800])
+        #expect(runtime.keyboardInset() == 0 && runtime.focusedKey == nil)
     }
 
     @Test func rotationPointerChangesAndEmbeddedViewsClearResizedState() {

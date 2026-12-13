@@ -178,7 +178,11 @@ function fullWindowViewport(canvas, doc, win) {
     probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;width:0;height:0;height:100lvh;box-sizing:content-box;' +
         'padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
     doc.body.append(probe);
-    let observer;
+    let observer, visualFrame = null, disposed = false;
+    function cancelVisual() {
+        if (visualFrame !== null) win.cancelAnimationFrame?.(visualFrame);
+        visualFrame = null;
+    }
     return {
         insets: [0, 0, 0, 0],
         visual: null,
@@ -196,32 +200,55 @@ function fullWindowViewport(canvas, doc, win) {
                 const bottom = Math.min(layoutH, top + vh);
                 return bottom > top ? [top, bottom, layoutH] : null;
             };
-            const update = event => {
-                const css = win.getComputedStyle(probe);
-                const insets = [css.paddingTop, css.paddingRight, css.paddingBottom, css.paddingLeft]
-                    .map(value => parseFloat(value) || 0);
-                if (insets.some((n, i) => n !== this.insets[i])) this.insets = insets;
+            let width, orientation;
+            const update = (layout = true) => {
+                if (disposed || options?.signal?.aborted) return;
+                cancelVisual();
+                const rotation = win.screen?.orientation;
+                const current = rotation?.type || (rotation?.angle ?? win.orientation);
+                let largeHeight = this.largeHeight;
+                // Safari can emit both scroll and resize for every keyboard animation frame.
+                // Read CSS only after a layout change, a rotation, or a probe resize.
+                if (layout || width !== win.innerWidth || orientation !== current) {
+                    width = win.innerWidth;
+                    orientation = current;
+                    const css = win.getComputedStyle(probe);
+                    const insets = [css.paddingTop, css.paddingRight, css.paddingBottom, css.paddingLeft]
+                        .map(value => parseFloat(value) || 0);
+                    if (insets.some((n, i) => n !== this.insets[i])) this.insets = insets;
+                    largeHeight = parseFloat(css.height) || 0;
+                }
                 const nextVisual = readVisual();
                 const visualChanged = (nextVisual === null) !== (this.visual === null) ||
                     (nextVisual && this.visual && (nextVisual.length !== this.visual.length ||
                         nextVisual.some((n, i) => i === 3 ? n !== this.visual[i] : Math.abs(n - this.visual[i]) > 0.5)));
-                const largeHeight = parseFloat(css.height) || 0;
                 if (visualChanged || this.largeHeight !== largeHeight) {
                     this.visual = nextVisual;
                     this.largeHeight = largeHeight;
                     onVisualViewport?.(nextVisual, largeHeight);
                 }
                 // visualViewport-only keyboard resize must not steal layout viewport size or drop focus.
-                if (event?.target !== win.visualViewport) resized();
+                if (layout && !disposed) resized();
             };
-            win.visualViewport?.addEventListener('resize', update, options);
-            win.visualViewport?.addEventListener('scroll', update, options);
-            win.addEventListener('resize', update, options);
+            const visualUpdate = () => {
+                if (disposed || visualFrame !== null) return;
+                if (!win.requestAnimationFrame) return update(false);
+                visualFrame = win.requestAnimationFrame(() => {
+                    visualFrame = null;
+                    update(false);
+                });
+            };
+            options?.signal?.addEventListener('abort', cancelVisual, { once: true });
+            win.visualViewport?.addEventListener('resize', visualUpdate, options);
+            win.visualViewport?.addEventListener('scroll', visualUpdate, options);
+            win.addEventListener('resize', () => update(), options);
             observer = new ResizeObserver(() => update());
             observer.observe(probe, {box:'border-box'});
             update();
         },
         dispose() {
+            disposed = true;
+            cancelVisual();
             observer?.disconnect();
             probe.remove();
         }
